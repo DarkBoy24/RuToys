@@ -1,0 +1,7 @@
+//! RuToys library crate exposing core launcher, settings, and Windows system modules.
+
+pub mod app;
+pub mod launcher;
+pub mod settings;
+pub mod system;
+pub mod utils;

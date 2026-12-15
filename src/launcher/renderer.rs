@@ -1,0 +1,727 @@
+//! Direct2D and DirectWrite renderer for the floating RuToys launcher window.
+
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
+    D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1SolidColorBrush,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWRITE_HIT_TEST_METRICS, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory,
+    IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::HDC;
+use windows::core::w;
+use windows_numerics::Vector2;
+
+use crate::launcher::input::SearchInput;
+use crate::settings::BackdropMode;
+
+/// Logical DIP dimensions of the Phase 1 launcher bar.
+pub const SEARCH_ROW_HEIGHT_DIP: f32 = 64.0;
+pub const FOOTER_HEIGHT_DIP: f32 = 34.0;
+pub const TOTAL_LAUNCHER_HEIGHT_DIP: u32 = 98;
+
+const PADDING_X: f32 = 18.0;
+const ICON_BOX_WIDTH: f32 = 28.0;
+const TEXT_LEFT: f32 = PADDING_X + ICON_BOX_WIDTH + 10.0;
+const CLEAR_BTN_SIZE: f32 = 24.0;
+
+/// Color palette resolved for dark/light mode and backdrop translucency.
+#[derive(Debug, Clone, Copy)]
+pub struct ThemePalette {
+    pub bg_tint: D2D1_COLOR_F,
+    pub border: D2D1_COLOR_F,
+    pub divider: D2D1_COLOR_F,
+    pub text_primary: D2D1_COLOR_F,
+    pub text_muted: D2D1_COLOR_F,
+    pub accent: D2D1_COLOR_F,
+    pub selection_bg: D2D1_COLOR_F,
+    pub clear_hover_bg: D2D1_COLOR_F,
+    pub badge_bg: D2D1_COLOR_F,
+}
+
+impl ThemePalette {
+    pub fn resolve(dark: bool, backdrop: BackdropMode, dwm_backdrop_supported: bool) -> Self {
+        let translucent = dwm_backdrop_supported && backdrop != BackdropMode::Solid;
+        if dark {
+            Self {
+                bg_tint: D2D1_COLOR_F {
+                    r: 0.11,
+                    g: 0.11,
+                    b: 0.13,
+                    a: if translucent { 0.72 } else { 0.97 },
+                },
+                border: D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 0.10,
+                },
+                divider: D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 0.08,
+                },
+                text_primary: D2D1_COLOR_F {
+                    r: 0.96,
+                    g: 0.96,
+                    b: 0.98,
+                    a: 1.0,
+                },
+                text_muted: D2D1_COLOR_F {
+                    r: 0.65,
+                    g: 0.67,
+                    b: 0.72,
+                    a: 1.0,
+                },
+                accent: D2D1_COLOR_F {
+                    r: 0.38,
+                    g: 0.68,
+                    b: 1.0,
+                    a: 1.0,
+                },
+                selection_bg: D2D1_COLOR_F {
+                    r: 0.38,
+                    g: 0.68,
+                    b: 1.0,
+                    a: 0.32,
+                },
+                clear_hover_bg: D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 0.10,
+                },
+                badge_bg: D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 0.07,
+                },
+            }
+        } else {
+            Self {
+                bg_tint: D2D1_COLOR_F {
+                    r: 0.97,
+                    g: 0.97,
+                    b: 0.99,
+                    a: if translucent { 0.78 } else { 0.98 },
+                },
+                border: D2D1_COLOR_F {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.10,
+                },
+                divider: D2D1_COLOR_F {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.08,
+                },
+                text_primary: D2D1_COLOR_F {
+                    r: 0.10,
+                    g: 0.11,
+                    b: 0.13,
+                    a: 1.0,
+                },
+                text_muted: D2D1_COLOR_F {
+                    r: 0.42,
+                    g: 0.44,
+                    b: 0.48,
+                    a: 1.0,
+                },
+                accent: D2D1_COLOR_F {
+                    r: 0.0,
+                    g: 0.42,
+                    b: 0.84,
+                    a: 1.0,
+                },
+                selection_bg: D2D1_COLOR_F {
+                    r: 0.0,
+                    g: 0.42,
+                    b: 0.84,
+                    a: 0.22,
+                },
+                clear_hover_bg: D2D1_COLOR_F {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.07,
+                },
+                badge_bg: D2D1_COLOR_F {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.05,
+                },
+            }
+        }
+    }
+}
+
+/// Interactive hit-test zones in DIP coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HitZone {
+    SearchInput,
+    ClearButton,
+    Outside,
+}
+
+/// Holds Direct2D + DirectWrite factories, DC render target, and typography formats.
+pub struct LauncherRenderer {
+    _d2d_factory: ID2D1Factory,
+    dwrite_factory: IDWriteFactory,
+    render_target: ID2D1DCRenderTarget,
+    input_format: IDWriteTextFormat,
+    footer_format: IDWriteTextFormat,
+    badge_format: IDWriteTextFormat,
+    scroll_x_dip: f32,
+}
+
+impl LauncherRenderer {
+    pub fn new(initial_dpi: u32) -> windows::core::Result<Self> {
+        let d2d_factory: ID2D1Factory =
+            unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
+
+        let dwrite_factory: IDWriteFactory =
+            unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
+
+        let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: initial_dpi as f32,
+            dpiY: initial_dpi as f32,
+            usage: D2D1_RENDER_TARGET_USAGE_NONE,
+            minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+        };
+
+        let render_target = unsafe { d2d_factory.CreateDCRenderTarget(&rt_props)? };
+        unsafe {
+            render_target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+
+        let input_format = create_text_format(&dwrite_factory, 19.0, DWRITE_FONT_WEIGHT_NORMAL)?;
+        let footer_format = create_text_format(&dwrite_factory, 12.0, DWRITE_FONT_WEIGHT_NORMAL)?;
+        let badge_format =
+            create_text_format(&dwrite_factory, 11.5, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
+
+        Ok(Self {
+            _d2d_factory: d2d_factory,
+            dwrite_factory,
+            render_target,
+            input_format,
+            footer_format,
+            badge_format,
+            scroll_x_dip: 0.0,
+        })
+    }
+
+    pub fn set_dpi(&self, dpi: u32) {
+        let d = dpi.max(96) as f32;
+        unsafe {
+            self.render_target.SetDpi(d, d);
+        }
+    }
+
+    /// Computes the clear button rectangle in DIPs for a given window width in DIPs.
+    pub fn clear_button_rect(width_dip: f32) -> D2D_RECT_F {
+        let right = width_dip - PADDING_X;
+        let left = right - CLEAR_BTN_SIZE;
+        let top = (SEARCH_ROW_HEIGHT_DIP - CLEAR_BTN_SIZE) * 0.5;
+        D2D_RECT_F {
+            left,
+            top,
+            right,
+            bottom: top + CLEAR_BTN_SIZE,
+        }
+    }
+
+    pub fn hit_test(
+        &self,
+        x_dip: f32,
+        y_dip: f32,
+        width_dip: f32,
+        has_text: bool,
+    ) -> HitZone {
+        if has_text {
+            let clear = Self::clear_button_rect(width_dip);
+            if x_dip >= clear.left
+                && x_dip <= clear.right
+                && y_dip >= clear.top
+                && y_dip <= clear.bottom
+            {
+                return HitZone::ClearButton;
+            }
+        }
+        if y_dip >= 0.0 && y_dip <= SEARCH_ROW_HEIGHT_DIP {
+            return HitZone::SearchInput;
+        }
+        HitZone::Outside
+    }
+
+    /// Hit-tests a DIP x-coordinate inside the search box to a UTF-16 text offset.
+    pub fn hit_test_text_offset(&self, input: &SearchInput, x_dip: f32) -> u32 {
+        if input.is_empty() {
+            return 0;
+        }
+        let utf16: Vec<u16> = input.text().encode_utf16().collect();
+        let Ok(layout) = (unsafe {
+            self.dwrite_factory
+                .CreateTextLayout(&utf16, &self.input_format, 10_000.0, SEARCH_ROW_HEIGHT_DIP)
+        }) else {
+            return input.cursor_utf16();
+        };
+
+        let rel_x = (x_dip - TEXT_LEFT + self.scroll_x_dip).max(0.0);
+        let mut is_trailing = windows::core::BOOL(0);
+        let mut is_inside = windows::core::BOOL(0);
+        let mut metrics = DWRITE_HIT_TEST_METRICS::default();
+        if unsafe {
+            layout.HitTestPoint(
+                rel_x,
+                SEARCH_ROW_HEIGHT_DIP * 0.5,
+                &raw mut is_trailing,
+                &raw mut is_inside,
+                &raw mut metrics,
+            )
+        }
+        .is_ok()
+        {
+            metrics.textPosition + if is_trailing.as_bool() { 1 } else { 0 }
+        } else {
+            input.cursor_utf16()
+        }
+    }
+
+    /// Renders a single frame to the Win32 `HDC` bound to `client_rect` (physical pixels).
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint(
+        &mut self,
+        hdc: HDC,
+        client_rect: RECT,
+        dpi: u32,
+        palette: ThemePalette,
+        input: &SearchInput,
+        caret_visible: bool,
+        clear_hovered: bool,
+        hotkey_label: &str,
+    ) -> windows::core::Result<()> {
+        self.set_dpi(dpi);
+        let scale = dpi.max(96) as f32 / 96.0;
+        let width_dip = (client_rect.right - client_rect.left) as f32 / scale;
+        let height_dip = (client_rect.bottom - client_rect.top) as f32 / scale;
+
+        unsafe {
+            self.render_target.BindDC(hdc, &raw const client_rect)?;
+            self.render_target.BeginDraw();
+            self.render_target.Clear(Some(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }));
+        }
+
+        let draw_result = self.draw_contents(
+            width_dip,
+            height_dip,
+            dpi,
+            palette,
+            input,
+            caret_visible,
+            clear_hovered,
+            hotkey_label,
+        );
+
+        unsafe {
+            self.render_target.EndDraw(None, None)?;
+        }
+        draw_result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_contents(
+        &mut self,
+        width_dip: f32,
+        height_dip: f32,
+        dpi: u32,
+        palette: ThemePalette,
+        input: &SearchInput,
+        caret_visible: bool,
+        clear_hovered: bool,
+        hotkey_label: &str,
+    ) -> windows::core::Result<()> {
+        let rt = &self.render_target;
+        let bg_brush = create_brush(rt, palette.bg_tint)?;
+        let border_brush = create_brush(rt, palette.border)?;
+        let divider_brush = create_brush(rt, palette.divider)?;
+        let primary_brush = create_brush(rt, palette.text_primary)?;
+        let muted_brush = create_brush(rt, palette.text_muted)?;
+        let accent_brush = create_brush(rt, palette.accent)?;
+        let selection_brush = create_brush(rt, palette.selection_bg)?;
+
+        let full_rect = D2D_RECT_F {
+            left: 0.0,
+            top: 0.0,
+            right: width_dip,
+            bottom: height_dip,
+        };
+        let border_rect = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: 0.5,
+                top: 0.5,
+                right: width_dip - 0.5,
+                bottom: height_dip - 0.5,
+            },
+            radiusX: 8.0,
+            radiusY: 8.0,
+        };
+
+        unsafe {
+            rt.FillRectangle(&full_rect, &bg_brush);
+            rt.DrawRoundedRectangle(&border_rect, &border_brush, 1.0, None);
+
+            // Search magnifier icon (crisp vector geometry).
+            let cx = PADDING_X + 10.0;
+            let cy = SEARCH_ROW_HEIGHT_DIP * 0.5 - 1.5;
+            let ellipse = D2D1_ELLIPSE {
+                point: Vector2 { x: cx, y: cy },
+                radiusX: 7.5,
+                radiusY: 7.5,
+            };
+            rt.DrawEllipse(&ellipse, &accent_brush, 1.9, None);
+            rt.DrawLine(
+                Vector2 {
+                    x: cx + 5.4,
+                    y: cy + 5.4,
+                },
+                Vector2 {
+                    x: cx + 10.8,
+                    y: cy + 10.8,
+                },
+                &accent_brush,
+                2.0,
+                None,
+            );
+        }
+
+        // Compute text viewport excluding clear button when non-empty.
+        let clear_rect = Self::clear_button_rect(width_dip);
+        let text_right = if input.is_empty() {
+            width_dip - PADDING_X
+        } else {
+            clear_rect.left - 8.0
+        };
+        let viewport_w = (text_right - TEXT_LEFT).max(40.0);
+
+        if input.is_empty() {
+            self.scroll_x_dip = 0.0;
+            let placeholder: Vec<u16> = "Search RuToys...".encode_utf16().collect();
+            let layout = unsafe {
+                self.dwrite_factory.CreateTextLayout(
+                    &placeholder,
+                    &self.input_format,
+                    viewport_w,
+                    SEARCH_ROW_HEIGHT_DIP,
+                )?
+            };
+            unsafe {
+                rt.DrawTextLayout(
+                    Vector2 {
+                        x: TEXT_LEFT,
+                        y: 0.0,
+                    },
+                    &layout,
+                    &muted_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
+            }
+
+            if caret_visible {
+                let caret_top = SEARCH_ROW_HEIGHT_DIP * 0.5 - 12.0;
+                unsafe {
+                    rt.DrawLine(
+                        Vector2 {
+                            x: TEXT_LEFT + 0.5,
+                            y: caret_top,
+                        },
+                        Vector2 {
+                            x: TEXT_LEFT + 0.5,
+                            y: caret_top + 24.0,
+                        },
+                        &accent_brush,
+                        1.6,
+                        None,
+                    );
+                }
+            }
+        } else {
+            let utf16: Vec<u16> = input.text().encode_utf16().collect();
+            let layout: IDWriteTextLayout = unsafe {
+                self.dwrite_factory.CreateTextLayout(
+                    &utf16,
+                    &self.input_format,
+                    10_000.0,
+                    SEARCH_ROW_HEIGHT_DIP,
+                )?
+            };
+
+            let mut caret_x = 0.0f32;
+            let mut caret_y = 0.0f32;
+            let mut hit_metrics = DWRITE_HIT_TEST_METRICS::default();
+            unsafe {
+                layout.HitTestTextPosition(
+                    input.cursor_utf16(),
+                    false,
+                    &raw mut caret_x,
+                    &raw mut caret_y,
+                    &raw mut hit_metrics,
+                )?;
+            }
+
+            // Keep caret smoothly inside viewport.
+            if caret_x - self.scroll_x_dip > viewport_w - 4.0 {
+                self.scroll_x_dip = caret_x - (viewport_w - 4.0);
+            } else if caret_x - self.scroll_x_dip < 0.0 {
+                self.scroll_x_dip = (caret_x - 16.0).max(0.0);
+            }
+
+            let clip_rect = D2D_RECT_F {
+                left: TEXT_LEFT,
+                top: 4.0,
+                right: text_right,
+                bottom: SEARCH_ROW_HEIGHT_DIP - 4.0,
+            };
+
+            unsafe {
+                rt.PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+                if let Some((sel_start, sel_len)) = input.selection_utf16() {
+                    let mut range_metrics = [DWRITE_HIT_TEST_METRICS::default(); 8];
+                    let mut actual_count = 0u32;
+                    if layout
+                        .HitTestTextRange(
+                            sel_start,
+                            sel_len,
+                            TEXT_LEFT - self.scroll_x_dip,
+                            0.0,
+                            Some(&mut range_metrics),
+                            &raw mut actual_count,
+                        )
+                        .is_ok()
+                    {
+                        let count = (actual_count as usize).min(range_metrics.len());
+                        for m in &range_metrics[..count] {
+                            let sel_rect = D2D_RECT_F {
+                                left: m.left,
+                                top: SEARCH_ROW_HEIGHT_DIP * 0.5 - 13.0,
+                                right: m.left + m.width,
+                                bottom: SEARCH_ROW_HEIGHT_DIP * 0.5 + 13.0,
+                            };
+                            rt.FillRectangle(&sel_rect, &selection_brush);
+                        }
+                    }
+                }
+
+                rt.DrawTextLayout(
+                    Vector2 {
+                        x: TEXT_LEFT - self.scroll_x_dip,
+                        y: 0.0,
+                    },
+                    &layout,
+                    &primary_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
+
+                if caret_visible {
+                    let draw_x = TEXT_LEFT - self.scroll_x_dip + caret_x;
+                    let caret_top = SEARCH_ROW_HEIGHT_DIP * 0.5 - 12.0;
+                    rt.DrawLine(
+                        Vector2 {
+                            x: draw_x,
+                            y: caret_top,
+                        },
+                        Vector2 {
+                            x: draw_x,
+                            y: caret_top + 24.0,
+                        },
+                        &accent_brush,
+                        1.6,
+                        None,
+                    );
+                }
+
+                rt.PopAxisAlignedClip();
+            }
+
+            // Clear button ("×")
+            if clear_hovered {
+                let hover_bg = create_brush(rt, palette.clear_hover_bg)?;
+                let rounded = D2D1_ROUNDED_RECT {
+                    rect: clear_rect,
+                    radiusX: 5.0,
+                    radiusY: 5.0,
+                };
+                unsafe {
+                    rt.FillRoundedRectangle(&rounded, &hover_bg);
+                }
+            }
+            let cx = (clear_rect.left + clear_rect.right) * 0.5;
+            let cy = (clear_rect.top + clear_rect.bottom) * 0.5;
+            let arm = 4.5;
+            unsafe {
+                rt.DrawLine(
+                    Vector2 {
+                        x: cx - arm,
+                        y: cy - arm,
+                    },
+                    Vector2 {
+                        x: cx + arm,
+                        y: cy + arm,
+                    },
+                    &muted_brush,
+                    1.5,
+                    None,
+                );
+                rt.DrawLine(
+                    Vector2 {
+                        x: cx + arm,
+                        y: cy - arm,
+                    },
+                    Vector2 {
+                        x: cx - arm,
+                        y: cy + arm,
+                    },
+                    &muted_brush,
+                    1.5,
+                    None,
+                );
+            }
+        }
+
+        // Divider + Phase 1 status footer.
+        unsafe {
+            rt.DrawLine(
+                Vector2 {
+                    x: PADDING_X,
+                    y: SEARCH_ROW_HEIGHT_DIP,
+                },
+                Vector2 {
+                    x: width_dip - PADDING_X,
+                    y: SEARCH_ROW_HEIGHT_DIP,
+                },
+                &divider_brush,
+                1.0,
+                None,
+            );
+        }
+
+        let scale_pct = ((dpi as f32 / 96.0) * 100.0).round() as u32;
+        let status = format!(
+            "{hotkey_label} Toggle   ·   Esc Hide   ·   {scale_pct}% DPI ({dpi})   ·   Phase 1 Core Ready"
+        );
+        let status_u16: Vec<u16> = status.encode_utf16().collect();
+        let status_layout = unsafe {
+            self.dwrite_factory.CreateTextLayout(
+                &status_u16,
+                &self.footer_format,
+                (width_dip - PADDING_X * 2.0 - 92.0).max(60.0),
+                FOOTER_HEIGHT_DIP,
+            )?
+        };
+        unsafe {
+            rt.DrawTextLayout(
+                Vector2 {
+                    x: PADDING_X,
+                    y: SEARCH_ROW_HEIGHT_DIP,
+                },
+                &status_layout,
+                &muted_brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            );
+        }
+
+        // Right-aligned RuToys version pill
+        let badge_brush = create_brush(rt, palette.badge_bg)?;
+        let badge_rect = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: width_dip - PADDING_X - 78.0,
+                top: SEARCH_ROW_HEIGHT_DIP + 6.0,
+                right: width_dip - PADDING_X,
+                bottom: height_dip - 6.0,
+            },
+            radiusX: 5.0,
+            radiusY: 5.0,
+        };
+        let badge_text: Vec<u16> = "RuToys 0.1".encode_utf16().collect();
+        let badge_layout = unsafe {
+            self.dwrite_factory.CreateTextLayout(
+                &badge_text,
+                &self.badge_format,
+                78.0,
+                FOOTER_HEIGHT_DIP - 12.0,
+            )?
+        };
+        unsafe {
+            rt.FillRoundedRectangle(&badge_rect, &badge_brush);
+            rt.DrawTextLayout(
+                Vector2 {
+                    x: badge_rect.rect.left + 8.0,
+                    y: badge_rect.rect.top,
+                },
+                &badge_layout,
+                &muted_brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            );
+        }
+
+        Ok(())
+    }
+}
+
+fn create_text_format(
+    factory: &IDWriteFactory,
+    size_dip: f32,
+    weight: DWRITE_FONT_WEIGHT,
+) -> windows::core::Result<IDWriteTextFormat> {
+    let format = unsafe {
+        factory.CreateTextFormat(
+            w!("Segoe UI Variable"),
+            None,
+            weight,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            size_dip,
+            w!("en-us"),
+        )?
+    };
+    unsafe {
+        format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+        format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        let _ = format;
+    }
+    let _ = DWRITE_MEASURING_MODE_NATURAL;
+    Ok(format)
+}
+
+fn create_brush(
+    rt: &ID2D1DCRenderTarget,
+    color: D2D1_COLOR_F,
+) -> windows::core::Result<ID2D1SolidColorBrush> {
+    unsafe { rt.CreateSolidColorBrush(&color, None) }
+}

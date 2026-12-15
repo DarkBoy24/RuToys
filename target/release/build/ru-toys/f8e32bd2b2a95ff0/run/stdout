@@ -1,0 +1,3 @@
+cargo:rerun-if-changed=E:\Web Projects\RuToys\assets\app.manifest
+cargo:rustc-link-arg-bins=/MANIFEST:EMBED
+cargo:rustc-link-arg-bins=/MANIFESTINPUT:E:\Web Projects\RuToys\assets\app.manifest

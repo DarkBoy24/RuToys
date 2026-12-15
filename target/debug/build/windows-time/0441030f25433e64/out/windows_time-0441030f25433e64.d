@@ -1,0 +1,9 @@
+E:\Web Projects\RuToys\target\debug\build\windows-time/0441030f25433e64\out\windows_time-0441030f25433e64.d: C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-time-0.101.0\src\lib.rs C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-time-0.101.0\src\bindings.rs C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-time-0.101.0\src\datetime.rs C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-time-0.101.0\src\timespan.rs C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-time-0.101.0\src\../readme.md
+
+E:\Web Projects\RuToys\target\debug\build\windows-time/0441030f25433e64\out\libwindows_time-0441030f25433e64.rmeta: C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-time-0.101.0\src\lib.rs C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-time-0.101.0\src\bindings.rs C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-time-0.101.0\src\datetime.rs C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-time-0.101.0\src\timespan.rs C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-time-0.101.0\src\../readme.md
+
+C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-time-0.101.0\src\lib.rs:
+C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-time-0.101.0\src\bindings.rs:
+C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-time-0.101.0\src\datetime.rs:
+C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-time-0.101.0\src\timespan.rs:
+C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-time-0.101.0\src\../readme.md:

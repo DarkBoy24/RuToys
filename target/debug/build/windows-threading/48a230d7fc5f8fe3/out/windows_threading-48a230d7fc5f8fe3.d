@@ -1,0 +1,10 @@
+E:\Web Projects\RuToys\target\debug\build\windows-threading/48a230d7fc5f8fe3\out\windows_threading-48a230d7fc5f8fe3.d: C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-threading-0.101.0\src\lib.rs C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-threading-0.101.0\src\bindings.rs C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-threading-0.101.0\src\pool.rs C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-threading-0.101.0\src\../readme.md
+
+E:\Web Projects\RuToys\target\debug\build\windows-threading/48a230d7fc5f8fe3\out\libwindows_threading-48a230d7fc5f8fe3.rlib: C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-threading-0.101.0\src\lib.rs C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-threading-0.101.0\src\bindings.rs C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-threading-0.101.0\src\pool.rs C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-threading-0.101.0\src\../readme.md
+
+E:\Web Projects\RuToys\target\debug\build\windows-threading/48a230d7fc5f8fe3\out\libwindows_threading-48a230d7fc5f8fe3.rmeta: C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-threading-0.101.0\src\lib.rs C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-threading-0.101.0\src\bindings.rs C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-threading-0.101.0\src\pool.rs C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-threading-0.101.0\src\../readme.md
+
+C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-threading-0.101.0\src\lib.rs:
+C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-threading-0.101.0\src\bindings.rs:
+C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-threading-0.101.0\src\pool.rs:
+C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-threading-0.101.0\src\../readme.md:

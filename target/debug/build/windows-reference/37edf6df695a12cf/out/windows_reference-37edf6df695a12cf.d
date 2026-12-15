@@ -1,0 +1,10 @@
+E:\Web Projects\RuToys\target\debug\build\windows-reference/37edf6df695a12cf\out\windows_reference-37edf6df695a12cf.d: C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-reference-0.101.0\src\lib.rs C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-reference-0.101.0\src\bindings.rs C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-reference-0.101.0\src\reference.rs C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-reference-0.101.0\src\../readme.md
+
+E:\Web Projects\RuToys\target\debug\build\windows-reference/37edf6df695a12cf\out\libwindows_reference-37edf6df695a12cf.rlib: C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-reference-0.101.0\src\lib.rs C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-reference-0.101.0\src\bindings.rs C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-reference-0.101.0\src\reference.rs C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-reference-0.101.0\src\../readme.md
+
+E:\Web Projects\RuToys\target\debug\build\windows-reference/37edf6df695a12cf\out\libwindows_reference-37edf6df695a12cf.rmeta: C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-reference-0.101.0\src\lib.rs C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-reference-0.101.0\src\bindings.rs C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-reference-0.101.0\src\reference.rs C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-reference-0.101.0\src\../readme.md
+
+C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-reference-0.101.0\src\lib.rs:
+C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-reference-0.101.0\src\bindings.rs:
+C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-reference-0.101.0\src\reference.rs:
+C:\Users\Lucifer\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\windows-reference-0.101.0\src\../readme.md:
