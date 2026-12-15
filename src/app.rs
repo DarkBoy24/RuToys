@@ -8,8 +8,8 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, MSG, PostMessageW, SetTimer, TranslateMessage, WM_CLOSE,
-    WM_TIMER,
+    DispatchMessageW, GetMessageW, KillTimer, MSG, PostMessageW, SetTimer, TranslateMessage,
+    WM_CLOSE, WM_TIMER,
 };
 
 use crate::launcher::hotkey::{LAUNCHER_HOTKEY_ID, RegisteredHotkey};
@@ -151,6 +151,7 @@ fn run_message_loop(hwnd: HWND, smoke_timer_enabled: bool) -> Result<(), String>
             && msg.wParam.0 == SMOKE_EXIT_TIMER_ID
         {
             unsafe {
+                let _ = KillTimer(Some(hwnd), SMOKE_EXIT_TIMER_ID);
                 let _ = PostMessageW(Some(hwnd), WM_CLOSE, Default::default(), Default::default());
             }
             continue;

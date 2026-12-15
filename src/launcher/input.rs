@@ -1,4 +1,5 @@
-//! Pure-Rust keyboard text input model with UTF-8/UTF-16 cursor, selection, and word navigation.
+//! Pure-Rust keyboard text input model with UTF-8/UTF-16 cursor, surrogate pair handling,
+//! selection, and word navigation.
 
 /// Result of handling an input edit or navigation action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +25,7 @@ pub struct SearchInput {
     text: String,
     cursor: usize,
     anchor: usize,
+    pending_high_surrogate: Option<u16>,
 }
 
 impl SearchInput {
@@ -74,6 +76,7 @@ impl SearchInput {
     }
 
     pub fn clear(&mut self) -> InputOutcome {
+        self.pending_high_surrogate = None;
         if self.text.is_empty() && self.cursor == 0 && self.anchor == 0 {
             return InputOutcome::NONE;
         }
@@ -87,6 +90,7 @@ impl SearchInput {
     }
 
     pub fn select_all(&mut self) -> InputOutcome {
+        self.pending_high_surrogate = None;
         let len = self.text.len();
         if self.anchor == 0 && self.cursor == len {
             return InputOutcome::NONE;
@@ -99,7 +103,43 @@ impl SearchInput {
         }
     }
 
+    /// Processes a single UTF-16 code unit from Win32 `WM_CHAR`, assembling UTF-16 surrogate pairs
+    /// for non-BMP Unicode characters (e.g., emojis, mathematical symbols, CJK Extension B).
+    pub fn push_utf16_unit(&mut self, unit: u16) -> InputOutcome {
+        if (0xD800..=0xDBFF).contains(&unit) {
+            self.pending_high_surrogate = Some(unit);
+            return InputOutcome::NONE;
+        }
+
+        if (0xDC00..=0xDFFF).contains(&unit) {
+            if let Some(high) = self.pending_high_surrogate.take() {
+                let codepoint =
+                    0x10000 + ((((high as u32) - 0xD800) << 10) | ((unit as u32) - 0xDC00));
+                if let Some(ch) = char::from_u32(codepoint) {
+                    return self.insert_char(ch);
+                }
+            }
+            return InputOutcome::NONE;
+        }
+
+        self.pending_high_surrogate = None;
+        match char::from_u32(unit as u32) {
+            Some(ch) => self.insert_char(ch),
+            None => InputOutcome::NONE,
+        }
+    }
+
+    /// Inserts a full Unicode scalar value (e.g., from `WM_UNICHAR`).
+    pub fn insert_scalar(&mut self, codepoint: u32) -> InputOutcome {
+        self.pending_high_surrogate = None;
+        match char::from_u32(codepoint) {
+            Some(ch) => self.insert_char(ch),
+            None => InputOutcome::NONE,
+        }
+    }
+
     pub fn insert_char(&mut self, ch: char) -> InputOutcome {
+        self.pending_high_surrogate = None;
         if ch.is_control() {
             return InputOutcome::NONE;
         }
@@ -109,6 +149,7 @@ impl SearchInput {
     }
 
     pub fn insert_str(&mut self, s: &str) -> InputOutcome {
+        self.pending_high_surrogate = None;
         // Strip line breaks so single-line search input stays clean on paste.
         let sanitized: String = s.chars().filter(|&c| c != '\r' && c != '\n').collect();
         if sanitized.is_empty() && self.cursor == self.anchor {
@@ -125,6 +166,7 @@ impl SearchInput {
     }
 
     pub fn backspace(&mut self, whole_word: bool) -> InputOutcome {
+        self.pending_high_surrogate = None;
         if self.cursor != self.anchor {
             self.delete_selection_internal();
             return InputOutcome {
@@ -150,6 +192,7 @@ impl SearchInput {
     }
 
     pub fn delete(&mut self, whole_word: bool) -> InputOutcome {
+        self.pending_high_surrogate = None;
         if self.cursor != self.anchor {
             self.delete_selection_internal();
             return InputOutcome {
@@ -173,6 +216,7 @@ impl SearchInput {
     }
 
     pub fn move_left(&mut self, whole_word: bool, extend_selection: bool) -> InputOutcome {
+        self.pending_high_surrogate = None;
         let new_pos = if !extend_selection && self.cursor != self.anchor {
             self.selection_byte_range().0
         } else if whole_word {
@@ -184,6 +228,7 @@ impl SearchInput {
     }
 
     pub fn move_right(&mut self, whole_word: bool, extend_selection: bool) -> InputOutcome {
+        self.pending_high_surrogate = None;
         let new_pos = if !extend_selection && self.cursor != self.anchor {
             self.selection_byte_range().1
         } else if whole_word {
@@ -195,15 +240,18 @@ impl SearchInput {
     }
 
     pub fn move_home(&mut self, extend_selection: bool) -> InputOutcome {
+        self.pending_high_surrogate = None;
         self.set_cursor(0, extend_selection)
     }
 
     pub fn move_end(&mut self, extend_selection: bool) -> InputOutcome {
+        self.pending_high_surrogate = None;
         self.set_cursor(self.text.len(), extend_selection)
     }
 
     /// Sets the caret from a DirectWrite UTF-16 hit-test offset.
     pub fn set_cursor_utf16(&mut self, utf16_offset: u32, extend_selection: bool) -> InputOutcome {
+        self.pending_high_surrogate = None;
         let byte_pos = self.utf16_to_byte_offset(utf16_offset);
         self.set_cursor(byte_pos, extend_selection)
     }
@@ -326,6 +374,63 @@ mod tests {
         let out = input.backspace(true);
         assert!(out.text_changed);
         assert_eq!(input.text(), "hello ");
+    }
+
+    #[test]
+    fn utf16_surrogate_pair_assembly_for_non_bmp_wm_char() {
+        let mut input = SearchInput::new();
+        // '🚀' (U+1F680) => UTF-16 [0xD83D, 0xDE80]
+        let out_hi = input.push_utf16_unit(0xD83D);
+        assert!(!out_hi.text_changed);
+        assert_eq!(input.text(), "");
+
+        let out_lo = input.push_utf16_unit(0xDE80);
+        assert!(out_lo.text_changed);
+        assert_eq!(input.text(), "🚀");
+        assert_eq!(input.cursor_utf16(), 2);
+
+        // '𝕏' (U+1D54F) => UTF-16 [0xD835, 0xDD4F]
+        let mut buf = [0u16; 2];
+        '𝕏'.encode_utf16(&mut buf);
+        assert!(!input.push_utf16_unit(buf[0]).text_changed);
+        assert!(input.push_utf16_unit(buf[1]).text_changed);
+        assert_eq!(input.text(), "🚀𝕏");
+        assert_eq!(input.cursor_utf16(), 4);
+
+        // Unpaired low surrogate is ignored, unpaired high surrogate followed by ASCII discards high.
+        assert!(!input.push_utf16_unit(0xDC00).text_changed);
+        assert!(!input.push_utf16_unit(0xD83D).text_changed);
+        assert!(input.push_utf16_unit('a' as u16).text_changed);
+        assert_eq!(input.text(), "🚀𝕏a");
+    }
+
+    #[test]
+    fn non_bmp_cursor_selection_insertion_and_deletion() {
+        let mut input = SearchInput::new();
+        input.insert_str("a🚀𝄞b");
+        assert_eq!(input.cursor_utf16(), 6); // 1 + 2 + 2 + 1
+
+        // Move left across 'b' and '𝄞' (1 + 2 UTF-16 units), selecting both.
+        input.move_left(false, true);
+        input.move_left(false, true);
+        assert_eq!(input.selected_text(), Some("𝄞b"));
+        assert_eq!(input.selection_utf16(), Some((3, 3)));
+
+        // Replace selected non-BMP range with another non-BMP character via scalar insert.
+        input.insert_scalar('𐍈' as u32);
+        assert_eq!(input.text(), "a🚀𐍈");
+        assert_eq!(input.cursor_utf16(), 5);
+
+        // Move home, move right past 'a', delete forward removes entire '🚀'.
+        input.move_home(false);
+        input.move_right(false, false);
+        assert_eq!(input.cursor_utf16(), 1);
+        input.delete(false);
+        assert_eq!(input.text(), "a𐍈");
+
+        // Mid-surrogate UTF-16 hit-test offset snaps cleanly to scalar boundary.
+        input.set_cursor_utf16(2, false);
+        assert_eq!(input.cursor_utf16(), 3);
     }
 
     #[test]

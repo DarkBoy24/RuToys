@@ -24,6 +24,7 @@ use windows_numerics::Vector2;
 
 use crate::launcher::input::SearchInput;
 use crate::settings::BackdropMode;
+use crate::system::monitor::{BASELINE_DPI, px_to_dip};
 
 /// Logical DIP dimensions of the Phase 1 launcher bar.
 pub const SEARCH_ROW_HEIGHT_DIP: f32 = 64.0;
@@ -233,7 +234,7 @@ impl LauncherRenderer {
     }
 
     pub fn set_dpi(&self, dpi: u32) {
-        let d = dpi.max(96) as f32;
+        let d = dpi.max(BASELINE_DPI) as f32;
         unsafe {
             self.render_target.SetDpi(d, d);
         }
@@ -303,7 +304,7 @@ impl LauncherRenderer {
         }
         .is_ok()
         {
-            metrics.textPosition + if is_trailing.as_bool() { 1 } else { 0 }
+            metrics.textPosition + if is_trailing.as_bool() { metrics.length } else { 0 }
         } else {
             input.cursor_utf16()
         }
@@ -323,9 +324,8 @@ impl LauncherRenderer {
         hotkey_label: &str,
     ) -> windows::core::Result<()> {
         self.set_dpi(dpi);
-        let scale = dpi.max(96) as f32 / 96.0;
-        let width_dip = (client_rect.right - client_rect.left) as f32 / scale;
-        let height_dip = (client_rect.bottom - client_rect.top) as f32 / scale;
+        let width_dip = px_to_dip(client_rect.right - client_rect.left, dpi);
+        let height_dip = px_to_dip(client_rect.bottom - client_rect.top, dpi);
 
         unsafe {
             self.render_target.BindDC(hdc, &raw const client_rect)?;
@@ -513,19 +513,29 @@ impl LauncherRenderer {
                 rt.PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
                 if let Some((sel_start, sel_len)) = input.selection_utf16() {
-                    let mut range_metrics = [DWRITE_HIT_TEST_METRICS::default(); 8];
+                    let mut range_metrics = vec![DWRITE_HIT_TEST_METRICS::default(); 8];
                     let mut actual_count = 0u32;
-                    if layout
-                        .HitTestTextRange(
+                    let origin_x = TEXT_LEFT - self.scroll_x_dip;
+                    let mut hit_res = layout.HitTestTextRange(
+                        sel_start,
+                        sel_len,
+                        origin_x,
+                        0.0,
+                        Some(&mut range_metrics),
+                        &raw mut actual_count,
+                    );
+                    if hit_res.is_err() && actual_count as usize > range_metrics.len() {
+                        range_metrics.resize(actual_count as usize, DWRITE_HIT_TEST_METRICS::default());
+                        hit_res = layout.HitTestTextRange(
                             sel_start,
                             sel_len,
-                            TEXT_LEFT - self.scroll_x_dip,
+                            origin_x,
                             0.0,
                             Some(&mut range_metrics),
                             &raw mut actual_count,
-                        )
-                        .is_ok()
-                    {
+                        );
+                    }
+                    if hit_res.is_ok() {
                         let count = (actual_count as usize).min(range_metrics.len());
                         for m in &range_metrics[..count] {
                             let sel_rect = D2D_RECT_F {

@@ -11,24 +11,22 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmExtendFrameIntoClientArea,
     DwmSetWindowAttribute,
 };
-use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT,
-};
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::MARGINS;
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_BACK, VK_C, VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT,
-    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_V, VK_X, VK_A,
+    GetKeyState, VK_A, VK_BACK, VK_C, VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT,
+    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_V, VK_X,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, IDC_ARROW, KillTimer, LoadCursorW,
-    PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, UnregisterClassW,
-    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT,
-    WM_SETFOCUS, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CREATESTRUCTW, CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW,
+    DestroyWindow, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, HTCLIENT, IDC_ARROW, KillTimer,
+    LoadCursorW, PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, UNICODE_NOCHAR,
+    UnregisterClassW, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
+    WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_SETFOCUS, WM_TIMER, WM_UNICHAR,
+    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
@@ -38,7 +36,10 @@ use crate::launcher::renderer::{
     HitZone, LauncherRenderer, TOTAL_LAUNCHER_HEIGHT_DIP, ThemePalette,
 };
 use crate::settings::{BackdropMode, Settings, ThemeMode};
-use crate::system::monitor::{active_monitor_metrics, compute_placement, metrics_for_monitor};
+use crate::system::monitor::{
+    BASELINE_DPI, active_monitor_metrics, compute_placement, placement_for_dpi_change, px_to_dip,
+    window_dpi,
+};
 use crate::utils::{
     copy_text_to_clipboard, current_memory_stats, is_windows_dark_mode, read_text_from_clipboard,
     to_wide_null, trim_working_set,
@@ -58,6 +59,7 @@ struct WindowState {
     clear_hovered: bool,
     current_dpi: u32,
     dwm_backdrop_supported: bool,
+    ncdestroy_reclaimed: bool,
 }
 
 /// Owns the hidden-by-default floating Win32 launcher window and its Direct2D renderer.
@@ -70,9 +72,17 @@ pub struct LauncherWindow {
 
 impl LauncherWindow {
     pub fn create(settings: Settings) -> windows::core::Result<Self> {
+        Self::create_with_options(settings, CLASS_NAME, None)
+    }
+
+    fn create_with_options(
+        settings: Settings,
+        class_name: &str,
+        parent_hwnd: Option<HWND>,
+    ) -> windows::core::Result<Self> {
         let hmodule = unsafe { GetModuleHandleW(None)? };
         let hinstance = HINSTANCE(hmodule.0);
-        let class_name_wide = to_wide_null(CLASS_NAME);
+        let class_name_wide = to_wide_null(class_name);
 
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -105,11 +115,12 @@ impl LauncherWindow {
             clear_hovered: false,
             current_dpi: placement.dpi,
             dwm_backdrop_supported: false,
+            ncdestroy_reclaimed: false,
         }));
 
         let raw_state = Rc::into_raw(Rc::clone(&state));
         let title_wide = to_wide_null("RuToys");
-        let hwnd = unsafe {
+        let hwnd = match unsafe {
             CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
                 PCWSTR(class_name_wide.as_ptr()),
@@ -119,16 +130,31 @@ impl LauncherWindow {
                 placement.y,
                 placement.width,
                 placement.height,
-                None,
+                parent_hwnd,
                 None,
                 Some(hinstance),
                 Some(raw_state.cast()),
-            )?
+            )
+        } {
+            Ok(h) => h,
+            Err(err) => {
+                // Reclaim raw_state only if WM_NCDESTROY did not already run during failure teardown.
+                if !state.borrow().ncdestroy_reclaimed {
+                    unsafe {
+                        drop(Rc::from_raw(raw_state));
+                    }
+                }
+                unsafe {
+                    let _ = UnregisterClassW(PCWSTR(class_name_wide.as_ptr()), Some(hinstance));
+                }
+                return Err(err);
+            }
         };
 
-        // Initialize DWM attributes (rounded corners, theme, Acrylic/Mica) if supported.
+        let effective_dpi = window_dpi(hwnd);
         let dwm_supported = {
-            let st = state.borrow();
+            let mut st = state.borrow_mut();
+            st.current_dpi = effective_dpi;
             configure_dwm_attributes(hwnd, &st.settings)
         };
         state.borrow_mut().dwm_backdrop_supported = dwm_supported;
@@ -149,51 +175,29 @@ impl LauncherWindow {
         self.state.borrow().visible
     }
 
+    /// Diagnostic helper: returns current `Rc` strong reference count for window state.
+    pub fn state_ref_count(&self) -> usize {
+        Rc::strong_count(&self.state)
+    }
+
+    /// Diagnostic helper: returns `true` once the Direct2D/DirectWrite renderer has been created.
+    pub fn is_renderer_initialized(&self) -> bool {
+        self.state.borrow().renderer.is_some()
+    }
+
+    /// Diagnostic helper: returns the tracked per-window DPI.
+    pub fn current_dpi(&self) -> u32 {
+        self.state.borrow().current_dpi
+    }
+
     /// Shows and focuses the launcher centered on the active monitor.
     pub fn show(&self) {
-        let start = Instant::now();
-        let metrics = active_monitor_metrics();
-        let (width_dip, dark_mode) = {
-            let mut st = self.state.borrow_mut();
-            st.current_dpi = metrics.dpi;
-            st.caret_visible = true;
-            st.visible = true;
-            let dark = resolve_dark_mode(&st.settings);
-            (st.settings.launcher_width_dip, dark)
-        };
-
-        apply_dwm_dark_mode(self.hwnd, dark_mode);
-
-        let placement = compute_placement(metrics, width_dip, TOTAL_LAUNCHER_HEIGHT_DIP);
-        unsafe {
-            let _ = SetWindowPos(
-                self.hwnd,
-                None,
-                placement.x,
-                placement.y,
-                placement.width,
-                placement.height,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-            let _ = ShowWindow(self.hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(self.hwnd);
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
-            SetTimer(Some(self.hwnd), CARET_TIMER_ID, CARET_BLINK_MS, None);
-        }
-
-        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-        info!(
-            appearance_ms = format_args!("{elapsed_ms:.2}"),
-            dpi = placement.dpi,
-            x = placement.x,
-            y = placement.y,
-            "Launcher shown"
-        );
+        show_from_proc(self.hwnd, &self.state);
     }
 
     /// Hides the launcher, stops idle timers, and optionally trims working set.
     pub fn hide(&self) {
-        hide_hwnd(self.hwnd, &self.state);
+        hide_from_proc(self.hwnd, &self.state);
     }
 
     pub fn toggle(&self) {
@@ -207,9 +211,10 @@ impl LauncherWindow {
 
 impl Drop for LauncherWindow {
     fn drop(&mut self) {
+        let already_reclaimed = self.state.borrow().ncdestroy_reclaimed;
         unsafe {
-            let _ = KillTimer(Some(self.hwnd), CARET_TIMER_ID);
-            if !self.hwnd.0.is_null() {
+            if !already_reclaimed && !self.hwnd.0.is_null() {
+                let _ = KillTimer(Some(self.hwnd), CARET_TIMER_ID);
                 let _ = DestroyWindow(self.hwnd);
             }
             let _ = UnregisterClassW(
@@ -217,38 +222,6 @@ impl Drop for LauncherWindow {
                 Some(self.hinstance),
             );
         }
-    }
-}
-
-fn hide_hwnd(hwnd: HWND, state: &Rc<RefCell<WindowState>>) {
-    let should_trim = {
-        let mut st = state.borrow_mut();
-        if !st.visible {
-            return;
-        }
-        st.visible = false;
-        st.clear_hovered = false;
-        if st.settings.clear_on_hide {
-            st.input.clear();
-        }
-        st.settings.trim_memory_on_hide
-    };
-
-    unsafe {
-        let _ = KillTimer(Some(hwnd), CARET_TIMER_ID);
-        let _ = ShowWindow(hwnd, SW_HIDE);
-    }
-
-    if should_trim {
-        trim_working_set();
-    }
-
-    if let Some(mem) = current_memory_stats() {
-        debug!(
-            working_set_mb = format_args!("{:.2}", mem.working_set_bytes as f64 / (1024.0 * 1024.0)),
-            private_mb = format_args!("{:.2}", mem.private_bytes as f64 / (1024.0 * 1024.0)),
-            "Launcher hidden"
-        );
     }
 }
 
@@ -322,8 +295,8 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == windows::Win32::UI::WindowsAndMessaging::WM_NCCREATE {
-        let create_struct = lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW;
+    if msg == WM_NCCREATE {
+        let create_struct = lparam.0 as *const CREATESTRUCTW;
         if !create_struct.is_null() {
             let ptr = unsafe { (*create_struct).lpCreateParams } as isize;
             unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr) };
@@ -342,7 +315,7 @@ unsafe extern "system" fn wnd_proc(
     match msg {
         WM_ERASEBKGND => LRESULT(1),
 
-        WM_NCHITTEST => LRESULT(windows::Win32::UI::WindowsAndMessaging::HTCLIENT as isize),
+        WM_NCHITTEST => LRESULT(HTCLIENT as isize),
 
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
@@ -353,7 +326,7 @@ unsafe extern "system" fn wnd_proc(
             }
             {
                 let mut st = state.borrow_mut();
-                let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+                let dpi = window_dpi(hwnd);
                 st.current_dpi = dpi;
                 let dark = resolve_dark_mode(&st.settings);
                 let palette =
@@ -435,25 +408,23 @@ unsafe extern "system" fn wnd_proc(
         }
 
         WM_DPICHANGED => {
-            let new_dpi = (wparam.0 & 0xFFFF) as u32;
+            let new_dpi = ((wparam.0 & 0xFFFF) as u32).max(BASELINE_DPI);
             let suggested = lparam.0 as *const RECT;
-            let (width_dip, height_dip) = {
+            let (width_dip, is_visible) = {
                 let mut st = state.borrow_mut();
-                st.current_dpi = new_dpi.max(96);
+                st.current_dpi = new_dpi;
                 if let Some(renderer) = st.renderer.as_ref() {
-                    renderer.set_dpi(st.current_dpi);
+                    renderer.set_dpi(new_dpi);
                 }
-                (st.settings.launcher_width_dip, TOTAL_LAUNCHER_HEIGHT_DIP)
+                (st.settings.launcher_width_dip, st.visible)
             };
-            if !suggested.is_null() {
-                let hmon = unsafe {
-                    windows::Win32::Graphics::Gdi::MonitorFromRect(
-                        suggested,
-                        windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
-                    )
-                };
-                let metrics = metrics_for_monitor(hmon);
-                let placement = compute_placement(metrics, width_dip, height_dip);
+            if is_visible && !suggested.is_null() {
+                let placement = placement_for_dpi_change(
+                    unsafe { &*suggested },
+                    new_dpi,
+                    width_dip,
+                    TOTAL_LAUNCHER_HEIGHT_DIP,
+                );
                 unsafe {
                     let _ = SetWindowPos(
                         hwnd,
@@ -464,10 +435,8 @@ unsafe extern "system" fn wnd_proc(
                         placement.height,
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     );
+                    let _ = InvalidateRect(Some(hwnd), None, false);
                 }
-            }
-            unsafe {
-                let _ = InvalidateRect(Some(hwnd), None, false);
             }
             LRESULT(0)
         }
@@ -562,26 +531,34 @@ unsafe extern "system" fn wnd_proc(
 
         WM_CHAR => {
             let code_unit = (wparam.0 & 0xFFFF) as u16;
-            if let Some(ch) = char::from_u32(code_unit as u32) {
-                if !ch.is_control() {
-                    let outcome = state.borrow_mut().input.insert_char(ch);
-                    if outcome.needs_repaint {
-                        reset_caret_and_repaint(hwnd, state);
-                    }
-                }
+            let outcome = state.borrow_mut().input.push_utf16_unit(code_unit);
+            if outcome.needs_repaint {
+                reset_caret_and_repaint(hwnd, state);
+            }
+            LRESULT(0)
+        }
+
+        WM_UNICHAR => {
+            if wparam.0 == UNICODE_NOCHAR as usize {
+                return LRESULT(1);
+            }
+            let outcome = state.borrow_mut().input.insert_scalar(wparam.0 as u32);
+            if outcome.needs_repaint {
+                reset_caret_and_repaint(hwnd, state);
             }
             LRESULT(0)
         }
 
         WM_MOUSEMOVE => {
-            let (x_dip, y_dip) = lparam_to_dip(lparam, state.borrow().current_dpi);
+            let dpi = window_dpi(hwnd);
+            let (x_dip, y_dip) = lparam_to_dip(lparam, dpi);
             let mut st = state.borrow_mut();
+            st.current_dpi = dpi;
             let width_dip = st.settings.launcher_width_dip as f32;
             let has_text = !st.input.is_empty();
-            let hovered = st
-                .renderer
-                .as_ref()
-                .is_some_and(|r| r.hit_test(x_dip, y_dip, width_dip, has_text) == HitZone::ClearButton);
+            let hovered = st.renderer.as_ref().is_some_and(|r| {
+                r.hit_test(x_dip, y_dip, width_dip, has_text) == HitZone::ClearButton
+            });
             if hovered != st.clear_hovered {
                 st.clear_hovered = hovered;
                 drop(st);
@@ -593,9 +570,11 @@ unsafe extern "system" fn wnd_proc(
         }
 
         WM_LBUTTONDOWN => {
-            let (x_dip, y_dip) = lparam_to_dip(lparam, state.borrow().current_dpi);
+            let dpi = window_dpi(hwnd);
+            let (x_dip, y_dip) = lparam_to_dip(lparam, dpi);
             let zone = {
-                let st = state.borrow();
+                let mut st = state.borrow_mut();
+                st.current_dpi = dpi;
                 let width_dip = st.settings.launcher_width_dip as f32;
                 let has_text = !st.input.is_empty();
                 st.renderer
@@ -613,9 +592,10 @@ unsafe extern "system" fn wnd_proc(
                     let shift = is_key_down(VK_SHIFT.0);
                     let offset = {
                         let st = state.borrow();
-                        st.renderer
-                            .as_ref()
-                            .map_or_else(|| st.input.cursor_utf16(), |r| r.hit_test_text_offset(&st.input, x_dip))
+                        st.renderer.as_ref().map_or_else(
+                            || st.input.cursor_utf16(),
+                            |r| r.hit_test_text_offset(&st.input, x_dip),
+                        )
                     };
                     let outcome = state.borrow_mut().input.set_cursor_utf16(offset, shift);
                     if outcome.needs_repaint {
@@ -642,7 +622,8 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
 
-        windows::Win32::UI::WindowsAndMessaging::WM_NCDESTROY => {
+        WM_NCDESTROY => {
+            state.borrow_mut().ncdestroy_reclaimed = true;
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 drop(Rc::from_raw(raw_ptr));
@@ -659,10 +640,9 @@ fn is_key_down(vk: u16) -> bool {
 }
 
 fn lparam_to_dip(lparam: LPARAM, dpi: u32) -> (f32, f32) {
-    let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
-    let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-    let scale = dpi.max(96) as f32 / 96.0;
-    (x_px / scale, y_px / scale)
+    let x_px = (lparam.0 & 0xFFFF) as i16 as i32;
+    let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+    (px_to_dip(x_px, dpi), px_to_dip(y_px, dpi))
 }
 
 fn reset_caret_and_repaint(hwnd: HWND, state: &RefCell<WindowState>) {
@@ -700,10 +680,23 @@ fn show_from_proc(hwnd: HWND, state: &RefCell<WindowState>) {
         let _ = InvalidateRect(Some(hwnd), None, false);
         SetTimer(Some(hwnd), CARET_TIMER_ID, CARET_BLINK_MS, None);
     }
+
+    // Re-sync with GetDpiForWindow in case SetWindowPos crossed onto a different-DPI monitor.
+    let actual_dpi = window_dpi(hwnd);
+    {
+        let mut st = state.borrow_mut();
+        st.current_dpi = actual_dpi;
+        if let Some(renderer) = st.renderer.as_ref() {
+            renderer.set_dpi(actual_dpi);
+        }
+    }
+
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
     info!(
         appearance_ms = format_args!("{elapsed_ms:.2}"),
-        dpi = placement.dpi,
+        dpi = actual_dpi,
+        x = placement.x,
+        y = placement.y,
         "Launcher shown"
     );
 }
@@ -728,6 +721,13 @@ fn hide_from_proc(hwnd: HWND, state: &RefCell<WindowState>) {
     if should_trim {
         trim_working_set();
     }
+    if let Some(mem) = current_memory_stats() {
+        debug!(
+            working_set_mb = format_args!("{:.2}", mem.working_set_bytes as f64 / (1024.0 * 1024.0)),
+            private_mb = format_args!("{:.2}", mem.private_bytes as f64 / (1024.0 * 1024.0)),
+            "Launcher hidden"
+        );
+    }
 }
 
 fn toggle_from_proc(hwnd: HWND, state: &RefCell<WindowState>) {
@@ -736,5 +736,35 @@ fn toggle_from_proc(hwnd: HWND, state: &RefCell<WindowState>) {
         hide_from_proc(hwnd, state);
     } else {
         show_from_proc(hwnd, state);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_window_failure_reclaims_rc_and_unregisters_class() {
+        let class_name = format!(
+            "RuToys.Test.FailCreate.{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        // Invalid parent HWND forces CreateWindowExW to fail.
+        let invalid_parent = HWND(0xDEAD_BEEFusize as *mut core::ffi::c_void);
+        let res = LauncherWindow::create_with_options(
+            Settings::default(),
+            &class_name,
+            Some(invalid_parent),
+        );
+        assert!(res.is_err(), "CreateWindowExW with invalid parent must fail");
+
+        // Re-registering the exact same class name must succeed, proving UnregisterClassW ran.
+        let win = LauncherWindow::create_with_options(Settings::default(), &class_name, None)
+            .expect("class should be unregistered on failure and reusable");
+        assert_eq!(win.state_ref_count(), 2);
+        drop(win);
     }
 }
