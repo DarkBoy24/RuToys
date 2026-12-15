@@ -146,10 +146,7 @@ fn run_message_loop(hwnd: HWND, smoke_timer_enabled: bool) -> Result<(), String>
             ));
         }
 
-        if smoke_timer_enabled
-            && msg.message == WM_TIMER
-            && msg.wParam.0 == SMOKE_EXIT_TIMER_ID
-        {
+        if smoke_timer_enabled && msg.message == WM_TIMER && msg.wParam.0 == SMOKE_EXIT_TIMER_ID {
             unsafe {
                 let _ = KillTimer(Some(hwnd), SMOKE_EXIT_TIMER_ID);
                 let _ = PostMessageW(Some(hwnd), WM_CLOSE, Default::default(), Default::default());

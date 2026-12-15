@@ -6,10 +6,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use tracing::{debug, error, info, warn};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND,
-    ERROR_HANDLE_EOF, ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_OPERATION_ABORTED,
-    ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_WRITE, GetLastError, HANDLE, HWND,
-    WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_HANDLE_EOF,
+    ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_NO_DATA, ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY,
+    ERROR_PIPE_CONNECTED, GENERIC_WRITE, GetLastError, HANDLE, HWND, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_INBOUND,
@@ -182,11 +181,7 @@ fn create_listening_pipe(wide_pipe: &[u16]) -> Option<HANDLE> {
             None,
         )
     };
-    if pipe.is_invalid() {
-        None
-    } else {
-        Some(pipe)
-    }
+    if pipe.is_invalid() { None } else { Some(pipe) }
 }
 
 /// Cancels an in-flight overlapped operation and waits for the kernel to retire `overlapped`
@@ -218,6 +213,7 @@ fn read_client_overlapped(
     let mut total = 0usize;
 
     while total < buf.len() {
+        // Manual-reset event must be reset before every overlapped read.
         if unsafe { ResetEvent(io_event) }.is_err() {
             return ReadOutcome::TimedOutOrAborted;
         }
@@ -227,78 +223,30 @@ fn read_client_overlapped(
             ..Default::default()
         };
 
-        let mut bytes_read = 0u32;
-        let res = unsafe {
+        // For overlapped I/O, pass NULL for lpNumberOfBytesRead and obtain the count
+        // from GetOverlappedResult to avoid undefined/partial byte counts.
+        let read_res = unsafe {
             ReadFile(
                 pipe,
                 Some(&mut buf[total..]),
-                Some(&raw mut bytes_read),
+                None,
                 Some(&raw mut overlapped),
             )
         };
 
-        match res {
+        let mut io_pending = false;
+        let mut more_data = false;
+        match read_res {
             Ok(()) => {
-                if bytes_read == 0 {
-                    break;
-                }
-                total += bytes_read as usize;
+                // Completed synchronously; bytes transferred are retrieved below.
             }
             Err(_) => {
                 let err = unsafe { GetLastError() };
-                if err == ERROR_MORE_DATA {
-                    total += bytes_read as usize;
-                } else if err == ERROR_IO_PENDING {
-                    let handles = [shutdown_event, io_event];
-                    let wait = unsafe {
-                        WaitForMultipleObjects(&handles, false, CLIENT_READ_TIMEOUT_MS)
-                    };
-                    if wait == WAIT_OBJECT_0 {
-                        unsafe {
-                            let _ = cancel_and_retire_overlapped(pipe, &raw const overlapped);
-                        }
-                        return ReadOutcome::Shutdown;
-                    } else if wait.0 == WAIT_OBJECT_0.0 + 1 {
-                        let mut transferred = 0u32;
-                        if unsafe {
-                            GetOverlappedResult(
-                                pipe,
-                                &raw const overlapped,
-                                &raw mut transferred,
-                                true,
-                            )
-                        }
-                        .is_ok()
-                        {
-                            if transferred == 0 {
-                                break;
-                            }
-                            total += transferred as usize;
-                        } else {
-                            let ov_err = unsafe { GetLastError() };
-                            if ov_err == ERROR_MORE_DATA {
-                                total += transferred as usize;
-                            } else if ov_err == ERROR_BROKEN_PIPE || ov_err == ERROR_HANDLE_EOF {
-                                break;
-                            } else {
-                                return ReadOutcome::TimedOutOrAborted;
-                            }
-                        }
-                    } else if wait == WAIT_TIMEOUT {
-                        let retired = unsafe {
-                            cancel_and_retire_overlapped(pipe, &raw const overlapped)
-                        };
-                        if let Some(n) = retired {
-                            total += n as usize;
-                            break;
-                        }
-                        return ReadOutcome::TimedOutOrAborted;
-                    } else {
-                        unsafe {
-                            let _ = cancel_and_retire_overlapped(pipe, &raw const overlapped);
-                        }
-                        return ReadOutcome::TimedOutOrAborted;
-                    }
+                if err == ERROR_IO_PENDING {
+                    io_pending = true;
+                } else if err == ERROR_MORE_DATA {
+                    // Synchronous completion with more data pending (rare for byte pipes).
+                    more_data = true;
                 } else if err == ERROR_BROKEN_PIPE || err == ERROR_HANDLE_EOF {
                     break;
                 } else {
@@ -307,9 +255,77 @@ fn read_client_overlapped(
             }
         }
 
+        let mut transferred = 0u32;
+        if io_pending {
+            let handles = [shutdown_event, io_event];
+            let wait = unsafe { WaitForMultipleObjects(&handles, false, CLIENT_READ_TIMEOUT_MS) };
+            if wait == WAIT_OBJECT_0 {
+                unsafe {
+                    let _ = cancel_and_retire_overlapped(pipe, &raw const overlapped);
+                }
+                return ReadOutcome::Shutdown;
+            } else if wait.0 == WAIT_OBJECT_0.0 + 1 {
+                let ok = unsafe {
+                    GetOverlappedResult(pipe, &raw const overlapped, &raw mut transferred, false)
+                }
+                .is_ok();
+                if !ok {
+                    let ov_err = unsafe { GetLastError() };
+                    if ov_err == ERROR_MORE_DATA {
+                        more_data = true;
+                    } else if ov_err == ERROR_BROKEN_PIPE || ov_err == ERROR_HANDLE_EOF {
+                        break;
+                    } else if ov_err == ERROR_OPERATION_ABORTED {
+                        return ReadOutcome::Shutdown;
+                    } else {
+                        unsafe {
+                            let _ = cancel_and_retire_overlapped(pipe, &raw const overlapped);
+                        }
+                        return ReadOutcome::TimedOutOrAborted;
+                    }
+                }
+            } else if wait == WAIT_TIMEOUT {
+                let retired = unsafe { cancel_and_retire_overlapped(pipe, &raw const overlapped) };
+                if let Some(n) = retired {
+                    total += n as usize;
+                    break;
+                }
+                return ReadOutcome::TimedOutOrAborted;
+            } else {
+                unsafe {
+                    let _ = cancel_and_retire_overlapped(pipe, &raw const overlapped);
+                }
+                return ReadOutcome::TimedOutOrAborted;
+            }
+        } else {
+            // Synchronous completion (success or ERROR_MORE_DATA): retrieve transferred count.
+            let ok = unsafe {
+                GetOverlappedResult(pipe, &raw const overlapped, &raw mut transferred, false)
+            }
+            .is_ok();
+            if !ok {
+                let ov_err = unsafe { GetLastError() };
+                if ov_err == ERROR_MORE_DATA {
+                    more_data = true;
+                } else if ov_err == ERROR_BROKEN_PIPE || ov_err == ERROR_HANDLE_EOF {
+                    break;
+                } else {
+                    return ReadOutcome::TimedOutOrAborted;
+                }
+            }
+        }
+
+        if transferred == 0 && !more_data {
+            break;
+        }
+        total += transferred as usize;
+
         if buf[..total].contains(&b'\n') || buf[..total].starts_with(b"WAKE") {
             break;
         }
+
+        // ERROR_MORE_DATA means there is more data; continue reading.
+        let _ = more_data;
     }
 
     ReadOutcome::Complete(total)
@@ -337,7 +353,8 @@ fn ipc_listener_loop(
 
     while let Some(pipe) = current_pipe.take() {
         // Check shutdown before arming a new overlapped connect.
-        let shutdown_check = unsafe { WaitForMultipleObjects(&[shutdown_event.as_handle()], false, 0) };
+        let shutdown_check =
+            unsafe { WaitForMultipleObjects(&[shutdown_event.as_handle()], false, 0) };
         if shutdown_check == WAIT_OBJECT_0 {
             unsafe {
                 let _ = CloseHandle(pipe);
@@ -370,12 +387,18 @@ fn ipc_listener_loop(
                 let win32_err = unsafe { GetLastError() };
                 if win32_err == ERROR_PIPE_CONNECTED {
                     connected = true;
+                } else if win32_err == ERROR_NO_DATA {
+                    // A client connected to the pre-created pipe instance and closed before
+                    // ConnectNamedPipe ran. Buffered data may still be readable; discard-check
+                    // via the read path rather than silently dropping the wake request.
+                    connected = true;
                 } else if win32_err == ERROR_IO_PENDING {
                     let handles = [shutdown_event.as_handle(), io_event];
                     let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
                     if wait == WAIT_OBJECT_0 {
                         // Retire overlapped I/O before leaving scope / closing pipe.
-                        let _ = unsafe { cancel_and_retire_overlapped(pipe, &raw const overlapped) };
+                        let _ =
+                            unsafe { cancel_and_retire_overlapped(pipe, &raw const overlapped) };
                         shutting_down = true;
                     } else if wait.0 == WAIT_OBJECT_0.0 + 1 {
                         let mut transferred = 0u32;
@@ -394,8 +417,12 @@ fn ipc_listener_loop(
                             shutting_down = true;
                         }
                     } else {
-                        warn!(wait_code = wait.0, "Unexpected WaitForMultipleObjects result in IPC");
-                        let _ = unsafe { cancel_and_retire_overlapped(pipe, &raw const overlapped) };
+                        warn!(
+                            wait_code = wait.0,
+                            "Unexpected WaitForMultipleObjects result in IPC"
+                        );
+                        let _ =
+                            unsafe { cancel_and_retire_overlapped(pipe, &raw const overlapped) };
                     }
                 } else {
                     debug!(
@@ -529,4 +556,273 @@ pub fn send_wake_signal(pipe_name: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::c_void;
+    use std::time::{Duration, Instant};
+    use windows::Win32::Foundation::{CloseHandle, HWND, WAIT_OBJECT_0};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_NONE, OPEN_EXISTING, WriteFile,
+    };
+    use windows::Win32::System::Threading::WaitForSingleObject;
+
+    fn unique_name(prefix: &str) -> String {
+        format!(
+            "{}.{}.{}",
+            prefix,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )
+    }
+
+    fn unique_pipe_name() -> String {
+        format!(r"\\.\pipe\{}", unique_name("rutoys_test"))
+    }
+
+    fn unique_mutex_name() -> String {
+        format!(r"Local\{}", unique_name("rutoys_mutex"))
+    }
+
+    fn connect_raw_pipe(pipe_name: &str) -> HANDLE {
+        let wide = to_wide_null(pipe_name);
+        for _ in 0..100 {
+            let file = unsafe {
+                CreateFileW(
+                    PCWSTR(wide.as_ptr()),
+                    GENERIC_WRITE.0,
+                    FILE_SHARE_NONE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    None,
+                )
+            };
+            match file {
+                Ok(h) => return h,
+                Err(_) => {
+                    let err = unsafe { GetLastError() };
+                    if err == ERROR_PIPE_BUSY {
+                        unsafe {
+                            let _ = WaitNamedPipeW(PCWSTR(wide.as_ptr()), 500);
+                        }
+                    } else {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            }
+        }
+        panic!("failed to connect to test pipe {pipe_name}");
+    }
+
+    fn connect_raw_pipe_overlapped(pipe_name: &str) -> (HANDLE, HANDLE) {
+        let wide = to_wide_null(pipe_name);
+        let mut handle = None;
+        for _ in 0..100 {
+            let file = unsafe {
+                CreateFileW(
+                    PCWSTR(wide.as_ptr()),
+                    GENERIC_WRITE.0,
+                    FILE_SHARE_NONE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED,
+                    None,
+                )
+            };
+            match file {
+                Ok(h) => {
+                    handle = Some(h);
+                    break;
+                }
+                Err(_) => {
+                    let err = unsafe { GetLastError() };
+                    if err == ERROR_PIPE_BUSY {
+                        unsafe {
+                            let _ = WaitNamedPipeW(PCWSTR(wide.as_ptr()), 500);
+                        }
+                    } else {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            }
+        }
+        let handle = handle.expect("failed to connect overlapped test pipe");
+        let event = unsafe { CreateEventW(None, true, false, None).expect("create event") };
+        (handle, event)
+    }
+
+    fn start_primary(pipe_name: &str) -> PrimaryInstance {
+        let mutex = unique_mutex_name();
+        match PrimaryInstance::acquire_named(&mutex, pipe_name, 0x0400 + 1).unwrap() {
+            AcquireOutcome::Primary(mut primary) => {
+                // Dummy HWND: PostMessageW to an invalid window is harmless but exercises code path.
+                primary.start_ipc_listener(HWND(std::ptr::null_mut::<c_void>()));
+                thread::sleep(Duration::from_millis(30));
+                primary
+            }
+            AcquireOutcome::SecondaryNotified { .. } => panic!("expected primary"),
+        }
+    }
+
+    #[test]
+    fn listener_starts_and_shutdown_joins_cleanly() {
+        let pipe = unique_pipe_name();
+        let mut primary = start_primary(&pipe);
+        assert!(primary.is_listener_running());
+        primary.shutdown();
+        assert!(!primary.is_listener_running());
+        primary.shutdown(); // idempotent
+        assert!(!primary.is_listener_running());
+    }
+
+    #[test]
+    fn shutdown_while_waiting_for_connection_does_not_hang() {
+        let pipe = unique_pipe_name();
+        let mut primary = start_primary(&pipe);
+        let start = Instant::now();
+        primary.shutdown();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(!primary.is_listener_running());
+    }
+
+    #[test]
+    fn shutdown_while_client_connected_but_incomplete_request_unblocks() {
+        let pipe = unique_pipe_name();
+        let mut primary = start_primary(&pipe);
+
+        let client = connect_raw_pipe(&pipe);
+        // Leave connection incomplete (no WAKE payload).
+        thread::sleep(Duration::from_millis(50));
+
+        let start = Instant::now();
+        primary.shutdown();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(!primary.is_listener_running());
+
+        unsafe {
+            let _ = CloseHandle(client);
+        }
+    }
+
+    #[test]
+    fn one_hundred_consecutive_wake_requests_all_succeed() {
+        let pipe = unique_pipe_name();
+        let mut primary = start_primary(&pipe);
+
+        for i in 0..100 {
+            let ok = send_wake_signal(&pipe);
+            assert!(ok, "wake request {i} failed");
+        }
+
+        thread::sleep(Duration::from_millis(50));
+        assert!(primary.is_listener_running());
+        primary.shutdown();
+        assert!(!primary.is_listener_running());
+    }
+
+    #[test]
+    fn overlapped_partial_write_then_completion_is_read() {
+        // Regression: overlapped ReadFile path must not depend on lpNumberOfBytesRead.
+        let pipe = unique_pipe_name();
+        let mut primary = start_primary(&pipe);
+
+        let (client, ev) = connect_raw_pipe_overlapped(&pipe);
+        let payload = b"WAKE\n";
+        let mut overlapped = OVERLAPPED {
+            hEvent: ev,
+            ..Default::default()
+        };
+        let mut written = 0u32;
+        let write_res = unsafe {
+            WriteFile(
+                client,
+                Some(payload),
+                Some(&raw mut written),
+                Some(&raw mut overlapped),
+            )
+        };
+        if write_res.is_err() {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_IO_PENDING {
+                let wait = unsafe { WaitForSingleObject(ev, 1000) };
+                assert_eq!(wait, WAIT_OBJECT_0);
+                let mut transferred = 0u32;
+                let ok = unsafe {
+                    GetOverlappedResult(client, &raw const overlapped, &raw mut transferred, false)
+                }
+                .is_ok();
+                assert!(ok);
+                written = transferred;
+            } else {
+                panic!("overlapped write failed: {err:?}");
+            }
+        }
+        assert_eq!(written as usize, payload.len());
+
+        thread::sleep(Duration::from_millis(40));
+        assert!(primary.is_listener_running());
+
+        unsafe {
+            let _ = CloseHandle(ev);
+            let _ = CloseHandle(client);
+        }
+        primary.shutdown();
+    }
+
+    #[test]
+    fn shutdown_during_pending_overlapped_connect_is_safe() {
+        for _ in 0..10 {
+            let pipe = unique_pipe_name();
+            let mut primary = start_primary(&pipe);
+            // Immediately shutdown while ConnectNamedPipe is likely pending.
+            primary.shutdown();
+            assert!(!primary.is_listener_running());
+        }
+    }
+
+    #[test]
+    fn shutdown_closes_listener_pipe_and_drop_releases_mutex() {
+        let pipe = unique_pipe_name();
+        let mutex = unique_mutex_name();
+        let mut primary = match PrimaryInstance::acquire_named(&mutex, &pipe, 0x0400 + 1).unwrap() {
+            AcquireOutcome::Primary(mut p) => {
+                p.start_ipc_listener(HWND(std::ptr::null_mut::<c_void>()));
+                p
+            }
+            AcquireOutcome::SecondaryNotified { .. } => panic!("expected primary"),
+        };
+        assert!(primary.is_listener_running());
+
+        primary.shutdown();
+        assert!(!primary.is_listener_running());
+
+        // With the listener thread joined and all server pipe handles closed, no pipe
+        // instance may remain connectable.
+        let wide = to_wide_null(&pipe);
+        let open = unsafe {
+            CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                GENERIC_WRITE.0,
+                FILE_SHARE_NONE,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+        };
+        assert!(open.is_err(), "pipe should not exist after shutdown");
+        assert_eq!(unsafe { GetLastError() }, ERROR_FILE_NOT_FOUND);
+
+        // Dropping the guard must close the mutex so another primary can acquire it.
+        drop(primary);
+        let reacquired = PrimaryInstance::acquire_named(&mutex, &pipe, 0x0400 + 1).unwrap();
+        assert!(matches!(reacquired, AcquireOutcome::Primary(_)));
+        drop(reacquired);
+    }
 }

@@ -151,7 +151,10 @@ mod tests {
     fn parses_compound_and_function_keys() {
         let spec = HotkeySpec::parse("Ctrl + Shift + F12").unwrap();
         assert_eq!(spec.vk, 0x7B);
-        assert!(spec.modifiers.contains(MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT));
+        assert!(
+            spec.modifiers
+                .contains(MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT)
+        );
     }
 
     #[test]

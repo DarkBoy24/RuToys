@@ -219,8 +219,7 @@ impl LauncherRenderer {
 
         let input_format = create_text_format(&dwrite_factory, 19.0, DWRITE_FONT_WEIGHT_NORMAL)?;
         let footer_format = create_text_format(&dwrite_factory, 12.0, DWRITE_FONT_WEIGHT_NORMAL)?;
-        let badge_format =
-            create_text_format(&dwrite_factory, 11.5, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
+        let badge_format = create_text_format(&dwrite_factory, 11.5, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
 
         Ok(Self {
             _d2d_factory: d2d_factory,
@@ -253,13 +252,7 @@ impl LauncherRenderer {
         }
     }
 
-    pub fn hit_test(
-        &self,
-        x_dip: f32,
-        y_dip: f32,
-        width_dip: f32,
-        has_text: bool,
-    ) -> HitZone {
+    pub fn hit_test(&self, x_dip: f32, y_dip: f32, width_dip: f32, has_text: bool) -> HitZone {
         if has_text {
             let clear = Self::clear_button_rect(width_dip);
             if x_dip >= clear.left
@@ -270,7 +263,7 @@ impl LauncherRenderer {
                 return HitZone::ClearButton;
             }
         }
-        if y_dip >= 0.0 && y_dip <= SEARCH_ROW_HEIGHT_DIP {
+        if (0.0..=SEARCH_ROW_HEIGHT_DIP).contains(&y_dip) {
             return HitZone::SearchInput;
         }
         HitZone::Outside
@@ -283,8 +276,12 @@ impl LauncherRenderer {
         }
         let utf16: Vec<u16> = input.text().encode_utf16().collect();
         let Ok(layout) = (unsafe {
-            self.dwrite_factory
-                .CreateTextLayout(&utf16, &self.input_format, 10_000.0, SEARCH_ROW_HEIGHT_DIP)
+            self.dwrite_factory.CreateTextLayout(
+                &utf16,
+                &self.input_format,
+                10_000.0,
+                SEARCH_ROW_HEIGHT_DIP,
+            )
         }) else {
             return input.cursor_utf16();
         };
@@ -304,7 +301,12 @@ impl LauncherRenderer {
         }
         .is_ok()
         {
-            metrics.textPosition + if is_trailing.as_bool() { metrics.length } else { 0 }
+            metrics.textPosition
+                + if is_trailing.as_bool() {
+                    metrics.length
+                } else {
+                    0
+                }
         } else {
             input.cursor_utf16()
         }
@@ -525,7 +527,8 @@ impl LauncherRenderer {
                         &raw mut actual_count,
                     );
                     if hit_res.is_err() && actual_count as usize > range_metrics.len() {
-                        range_metrics.resize(actual_count as usize, DWRITE_HIT_TEST_METRICS::default());
+                        range_metrics
+                            .resize(actual_count as usize, DWRITE_HIT_TEST_METRICS::default());
                         hit_res = layout.HitTestTextRange(
                             sel_start,
                             sel_len,

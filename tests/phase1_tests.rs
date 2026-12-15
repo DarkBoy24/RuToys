@@ -1,28 +1,37 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ru_toys::launcher::hotkey::{HotkeySpec, RegisteredHotkey};
 use ru_toys::launcher::window::LauncherWindow;
-use ru_toys::settings::{BackdropMode, Settings, ThemeMode};
 use ru_toys::settings::storage::{load_or_create, save_atomic};
+use ru_toys::settings::{BackdropMode, Settings, ThemeMode};
 use ru_toys::system::monitor::{
-    MonitorMetrics, compute_placement, dip_to_px, dpi_scale, px_to_dip, window_dpi,
+    MonitorMetrics, compute_placement, dip_to_px, dpi_scale, metrics_for_monitor, px_to_dip,
+    window_dpi,
 };
 use ru_toys::system::single_instance::{AcquireOutcome, PrimaryInstance, send_wake_signal};
 use ru_toys::utils::{copy_text_to_clipboard, read_text_from_clipboard, to_wide_null};
 use windows::Win32::Foundation::{CloseHandle, GENERIC_WRITE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_NONE, OPEN_EXISTING};
+use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+use windows::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_NONE, OPEN_EXISTING, WriteFile};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, HWND_MESSAGE, MSG,
-    PM_REMOVE, PeekMessageW, PostMessageW, RegisterClassExW, SendMessageW, TranslateMessage,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowRect, HWND_MESSAGE,
+    MSG, PM_REMOVE, PeekMessageW, PostMessageW, RegisterClassExW, SendMessageW, TranslateMessage,
     UNICODE_NOCHAR, UnregisterClassW, WM_APP, WM_CHAR, WM_CLOSE, WM_PAINT, WM_QUIT, WM_UNICHAR,
     WNDCLASSEXW,
 };
 use windows::core::PCWSTR;
 
 const TEST_WAKE_MSG: u32 = WM_APP + 42;
+
+// LauncherWindow::create registers a process-wide window class name, so tests that
+// create the launcher must not run concurrently with each other.
+static WINDOW_CLASS_LOCK: Mutex<()> = Mutex::new(());
 
 fn unique_suffix() -> String {
     format!(
@@ -128,13 +137,19 @@ fn single_instance_mutex_and_ipc_wake_deliver_message() {
         .expect("secondary acquire failed");
     match secondary {
         AcquireOutcome::SecondaryNotified { woke_primary } => {
-            assert!(woke_primary, "secondary should successfully wake primary over pipe");
+            assert!(
+                woke_primary,
+                "secondary should successfully wake primary over pipe"
+            );
         }
         AcquireOutcome::Primary(_) => panic!("expected secondary detection"),
     }
 
     let got = drain_wake_messages(hwnd, 1, Duration::from_secs(2));
-    assert_eq!(got, 1, "primary HWND did not receive WM_APP_WAKE from IPC pipe");
+    assert_eq!(
+        got, 1,
+        "primary HWND did not receive WM_APP_WAKE from IPC pipe"
+    );
 
     drop(primary);
     destroy_message_window(hwnd, &class_wide);
@@ -162,10 +177,7 @@ fn ipc_100_plus_consecutive_wake_requests_all_succeed() {
 
     const BURST_COUNT: usize = 120;
     for i in 0..BURST_COUNT {
-        assert!(
-            send_wake_signal(&pipe_name),
-            "consecutive wake #{i} failed"
-        );
+        assert!(send_wake_signal(&pipe_name), "consecutive wake #{i} failed");
     }
 
     let delivered = drain_wake_messages(hwnd, BURST_COUNT, Duration::from_secs(5));
@@ -176,6 +188,58 @@ fn ipc_100_plus_consecutive_wake_requests_all_succeed() {
 
     primary.shutdown();
     assert!(!primary.is_listener_running());
+    drop(primary);
+    destroy_message_window(hwnd, &class_wide);
+}
+
+#[test]
+fn ipc_fragmented_wake_request_is_assembled_and_delivered() {
+    let suffix = unique_suffix();
+    let mutex_name = format!(r"Local\RuToys.Test.FragmentedMutex.{suffix}");
+    let pipe_name = format!(r"\\.\pipe\RuToys.Test.FragmentedPipe.{suffix}");
+
+    let (hwnd, class_wide) = create_message_window(&format!("RuToys.Test.Fragmented.{suffix}"));
+    let mut primary = match PrimaryInstance::acquire_named(&mutex_name, &pipe_name, TEST_WAKE_MSG)
+        .expect("primary acquire failed")
+    {
+        AcquireOutcome::Primary(p) => p,
+        AcquireOutcome::SecondaryNotified { .. } => panic!("expected primary"),
+    };
+    primary.start_ipc_listener(hwnd);
+
+    let wide_pipe = to_wide_null(&pipe_name);
+    let client = unsafe {
+        CreateFileW(
+            PCWSTR(wide_pipe.as_ptr()),
+            GENERIC_WRITE.0,
+            FILE_SHARE_NONE,
+            None,
+            OPEN_EXISTING,
+            Default::default(),
+            None,
+        )
+        .expect("client failed to connect to pipe")
+    };
+
+    let mut written = 0u32;
+    unsafe {
+        WriteFile(client, Some(b"WA"), Some(&raw mut written), None)
+            .expect("first fragment write failed");
+    }
+    assert_eq!(written, 2);
+    // Let the server perform a fresh overlapped read for the remaining bytes.
+    std::thread::sleep(Duration::from_millis(40));
+    unsafe {
+        WriteFile(client, Some(b"KE\n"), Some(&raw mut written), None)
+            .expect("second fragment write failed");
+        let _ = CloseHandle(client);
+    }
+    assert_eq!(written, 3);
+
+    let delivered = drain_wake_messages(hwnd, 1, Duration::from_secs(2));
+    assert_eq!(delivered, 1, "fragmented WAKE request was not delivered");
+
+    primary.shutdown();
     drop(primary);
     destroy_message_window(hwnd, &class_wide);
 }
@@ -342,10 +406,12 @@ fn global_hotkey_register_and_unregister_lifecycle() {
 fn multimonitor_dpi_and_settings_integration() {
     let dir = std::env::temp_dir().join(format!("rutoys_phase1_int_{}", unique_suffix()));
     let path = dir.join("settings.toml");
-    let mut cfg = Settings::default();
-    cfg.theme = ThemeMode::Light;
-    cfg.backdrop = BackdropMode::Solid;
-    cfg.launcher_width_dip = 720;
+    let cfg = Settings {
+        theme: ThemeMode::Light,
+        backdrop: BackdropMode::Solid,
+        launcher_width_dip: 720,
+        ..Default::default()
+    };
     save_atomic(&path, &cfg).unwrap();
     let loaded = load_or_create(&path);
     assert_eq!(loaded, cfg);
@@ -389,10 +455,94 @@ fn multimonitor_dpi_and_settings_integration() {
 }
 
 #[test]
+fn window_show_geometry_matches_actual_per_monitor_dpi() {
+    let _window_class_guard = WINDOW_CLASS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    struct RestoreThreadDpi(DPI_AWARENESS_CONTEXT);
+    impl Drop for RestoreThreadDpi {
+        fn drop(&mut self) {
+            unsafe {
+                SetThreadDpiAwarenessContext(self.0);
+            }
+        }
+    }
+    let previous =
+        unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let _restore = RestoreThreadDpi(previous);
+
+    let settings = Settings {
+        hide_on_focus_loss: false,
+        clear_on_hide: false,
+        launcher_width_dip: 680,
+        ..Default::default()
+    };
+    let window = LauncherWindow::create(settings.clone()).expect("LauncherWindow::create failed");
+    let hwnd = window.hwnd();
+
+    // Hidden initial geometry must already use the window's actual per-monitor DPI.
+    let initial_dpi = window_dpi(hwnd);
+    assert_eq!(window.current_dpi(), initial_dpi);
+    let initial_monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let initial_metrics = metrics_for_monitor(initial_monitor);
+    let expected_initial = compute_placement(
+        MonitorMetrics {
+            work_area: initial_metrics.work_area,
+            dpi: initial_dpi,
+        },
+        settings.launcher_width_dip,
+        98,
+    );
+    let mut initial_rect = RECT::default();
+    unsafe {
+        GetWindowRect(hwnd, &raw mut initial_rect).expect("GetWindowRect failed");
+    }
+    assert_eq!(initial_rect.left, expected_initial.x);
+    assert_eq!(initial_rect.top, expected_initial.y);
+    assert_eq!(
+        initial_rect.right - initial_rect.left,
+        expected_initial.width
+    );
+    assert_eq!(
+        initial_rect.bottom - initial_rect.top,
+        expected_initial.height
+    );
+
+    window.show();
+
+    let dpi = window_dpi(hwnd);
+    assert!(dpi >= 96, "unexpected window DPI: {dpi}");
+    assert_eq!(window.current_dpi(), dpi);
+
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let metrics = metrics_for_monitor(monitor);
+    let expected = compute_placement(
+        MonitorMetrics {
+            work_area: metrics.work_area,
+            dpi,
+        },
+        settings.launcher_width_dip,
+        98,
+    );
+    let mut rect = RECT::default();
+    unsafe {
+        GetWindowRect(hwnd, &raw mut rect).expect("GetWindowRect failed");
+    }
+    assert_eq!(rect.left, expected.x);
+    assert_eq!(rect.top, expected.y);
+    assert_eq!(rect.right - rect.left, expected.width);
+    assert_eq!(rect.bottom - rect.top, expected.height);
+
+    window.hide();
+    drop(window);
+}
+
+#[test]
 fn window_unicode_surrogate_input_paint_and_resource_cleanup() {
-    let mut settings = Settings::default();
-    settings.hide_on_focus_loss = false;
-    settings.clear_on_hide = false;
+    let _window_class_guard = WINDOW_CLASS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let settings = Settings {
+        hide_on_focus_loss: false,
+        clear_on_hide: false,
+        ..Default::default()
+    };
 
     let window = LauncherWindow::create(settings.clone()).expect("LauncherWindow::create failed");
     let hwnd = window.hwnd();
@@ -404,7 +554,12 @@ fn window_unicode_surrogate_input_paint_and_resource_cleanup() {
 
     // Verify WM_UNICHAR probe (UNICODE_NOCHAR -> 1).
     let unichar_probe = unsafe {
-        SendMessageW(hwnd, WM_UNICHAR, WPARAM(UNICODE_NOCHAR as usize), LPARAM(0))
+        SendMessageW(
+            hwnd,
+            WM_UNICHAR,
+            Some(WPARAM(UNICODE_NOCHAR as usize)),
+            Some(LPARAM(0)),
+        )
     };
     assert_eq!(unichar_probe.0, 1);
 
@@ -412,10 +567,25 @@ fn window_unicode_surrogate_input_paint_and_resource_cleanup() {
     let mut rocket_u16 = [0u16; 2];
     '🚀'.encode_utf16(&mut rocket_u16);
     unsafe {
-        SendMessageW(hwnd, WM_CHAR, WPARAM(rocket_u16[0] as usize), LPARAM(0));
-        SendMessageW(hwnd, WM_CHAR, WPARAM(rocket_u16[1] as usize), LPARAM(0));
-        SendMessageW(hwnd, WM_UNICHAR, WPARAM('𝄞' as usize), LPARAM(0));
-        SendMessageW(hwnd, WM_PAINT, WPARAM(0), LPARAM(0));
+        SendMessageW(
+            hwnd,
+            WM_CHAR,
+            Some(WPARAM(rocket_u16[0] as usize)),
+            Some(LPARAM(0)),
+        );
+        SendMessageW(
+            hwnd,
+            WM_CHAR,
+            Some(WPARAM(rocket_u16[1] as usize)),
+            Some(LPARAM(0)),
+        );
+        SendMessageW(
+            hwnd,
+            WM_UNICHAR,
+            Some(WPARAM('𝄞' as usize)),
+            Some(LPARAM(0)),
+        );
+        SendMessageW(hwnd, WM_PAINT, Some(WPARAM(0)), Some(LPARAM(0)));
     }
 
     assert!(
@@ -447,7 +617,10 @@ fn window_unicode_surrogate_input_paint_and_resource_cleanup() {
         std::thread::sleep(Duration::from_millis(5));
     }
 
-    assert!(saw_quit.load(Ordering::SeqCst), "WM_QUIT not received after WM_CLOSE");
+    assert!(
+        saw_quit.load(Ordering::SeqCst),
+        "WM_QUIT not received after WM_CLOSE"
+    );
     assert_eq!(
         window.state_ref_count(),
         1,

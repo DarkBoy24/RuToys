@@ -1,20 +1,22 @@
 //! Shared Windows and general utility helpers for RuToys.
 
 use std::path::PathBuf;
-use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE, HGLOBAL, HWND};
+use windows::Win32::Foundation::{ERROR_SUCCESS, GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
-    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows::Win32::System::ProcessStatus::{
     GetProcessMemoryInfo, K32EmptyWorkingSet, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::System::Threading::GetCurrentProcess;
-use windows::Win32::UI::Shell::{FOLDERID_RoamingAppData, FOLDERID_LocalAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+use windows::Win32::UI::Shell::{
+    FOLDERID_LocalAppData, FOLDERID_RoamingAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+};
 use windows::core::{GUID, PCWSTR};
 
 const CF_UNICODETEXT_FMT: u32 = 13;
@@ -35,9 +37,9 @@ pub fn from_wide_null(wide: &[u16]) -> String {
 fn known_folder_path(folder_id: &GUID) -> Option<PathBuf> {
     unsafe {
         let raw = SHGetKnownFolderPath(folder_id, KF_FLAG_DEFAULT, None).ok()?;
-        let path = PathBuf::from(raw.to_string().ok()?);
+        let path = raw.to_string().ok().map(PathBuf::from);
         CoTaskMemFree(Some(raw.as_ptr().cast()));
-        Some(path)
+        path
     }
 }
 
@@ -123,12 +125,17 @@ pub fn copy_text_to_clipboard(owner: Option<HWND>, text: &str) -> windows::core:
             let hmem: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE, byte_len)?;
             let locked = GlobalLock(hmem);
             if locked.is_null() {
+                let _ = GlobalFree(Some(hmem));
                 return Err(windows::core::Error::from_thread());
             }
             std::ptr::copy_nonoverlapping(wide.as_ptr(), locked.cast::<u16>(), wide.len());
             let _ = GlobalUnlock(hmem);
-            // Once SetClipboardData succeeds, the system owns hmem.
-            SetClipboardData(CF_UNICODETEXT_FMT, Some(HANDLE(hmem.0)))?;
+            // Once SetClipboardData succeeds, the system owns hmem. Free it on failure.
+            let set_result = SetClipboardData(CF_UNICODETEXT_FMT, Some(HANDLE(hmem.0)));
+            if set_result.is_err() {
+                let _ = GlobalFree(Some(hmem));
+            }
+            set_result?;
             Ok(())
         })();
         let _ = CloseClipboard();
@@ -143,14 +150,15 @@ pub fn read_text_from_clipboard(owner: Option<HWND>) -> Option<String> {
         let result = (|| -> Option<String> {
             let handle = GetClipboardData(CF_UNICODETEXT_FMT).ok()?;
             let hmem = HGLOBAL(handle.0);
+            let max_units = (GlobalSize(hmem) / std::mem::size_of::<u16>()).min(512 * 1024);
             let locked = GlobalLock(hmem);
             if locked.is_null() {
                 return None;
             }
             let ptr = locked.cast::<u16>();
             let mut len = 0usize;
-            // Bound scan to 1 MiB of UTF-16 code units to guard malformed buffers.
-            while len < 512 * 1024 && *ptr.add(len) != 0 {
+            // Bound scan to the real allocation size (and a 1 MiB safety cap).
+            while len < max_units && *ptr.add(len) != 0 {
                 len += 1;
             }
             let slice = std::slice::from_raw_parts(ptr, len);

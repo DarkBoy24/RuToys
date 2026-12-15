@@ -99,11 +99,13 @@ mod tests {
         ));
         let path = dir.join("settings.toml");
 
-        let mut custom = Settings::default();
-        custom.hotkey = "Ctrl+Space".to_string();
-        custom.theme = ThemeMode::Dark;
-        custom.backdrop = BackdropMode::Mica;
-        custom.launcher_width_dip = 800;
+        let custom = Settings {
+            hotkey: "Ctrl+Space".to_string(),
+            theme: ThemeMode::Dark,
+            backdrop: BackdropMode::Mica,
+            launcher_width_dip: 800,
+            ..Default::default()
+        };
 
         save_atomic(&path, &custom).expect("save_atomic should succeed");
         let loaded = load_or_create(&path);
@@ -129,7 +131,10 @@ mod tests {
         let loaded = load_or_create(&path);
         assert_eq!(loaded, Settings::default());
         // Original malformed file must remain untouched rather than being clobbered.
-        assert_eq!(fs::read_to_string(&path).unwrap(), "hotkey = [not valid toml");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "hotkey = [not valid toml"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

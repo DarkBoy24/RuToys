@@ -150,8 +150,9 @@ impl SearchInput {
 
     pub fn insert_str(&mut self, s: &str) -> InputOutcome {
         self.pending_high_surrogate = None;
-        // Strip line breaks so single-line search input stays clean on paste.
-        let sanitized: String = s.chars().filter(|&c| c != '\r' && c != '\n').collect();
+        // Strip all control characters (line breaks, tabs, NUL, etc.) so single-line
+        // search input stays clean and consistent with single-character insertion.
+        let sanitized: String = s.chars().filter(|&c| !c.is_control()).collect();
         if sanitized.is_empty() && self.cursor == self.anchor {
             return InputOutcome::NONE;
         }
@@ -446,6 +447,18 @@ mod tests {
         input.insert_str("gamma");
         assert_eq!(input.text(), "gamma");
         assert_eq!(input.selected_text(), None);
+
+        // Pasted control characters must be stripped just like insert_char rejects them.
+        input.select_all();
+        input.insert_str("a\tb\u{0000}c\u{0007}d");
+        assert_eq!(input.text(), "abcd");
+        assert_eq!(input.cursor_utf16(), 4);
+
+        // Pasting only control characters over a selection replaces it with nothing.
+        input.select_all();
+        input.insert_str("\r\n\t");
+        assert_eq!(input.text(), "");
+        assert_eq!(input.cursor_utf16(), 0);
     }
 
     #[test]

@@ -98,17 +98,18 @@ pub fn metrics_for_monitor(hmonitor: HMONITOR) -> MonitorMetrics {
     }
 }
 
-/// Computes placement for a `WM_DPICHANGED` transition using the suggested rect's monitor
-/// work area and the authoritative `new_dpi` supplied by Windows in `wParam`.
+/// Computes centered launcher placement on the monitor containing `reference_rect`,
+/// using the authoritative per-window DPI (for example from `GetDpiForWindow`) instead of
+/// the monitor-query DPI.
 pub fn placement_for_dpi_change(
-    suggested_rect: &RECT,
-    new_dpi: u32,
+    reference_rect: &RECT,
+    authoritative_dpi: u32,
     width_dip: u32,
     height_dip: u32,
 ) -> MonitorPlacement {
-    let hmon = unsafe { MonitorFromRect(suggested_rect, MONITOR_DEFAULTTONEAREST) };
+    let hmon = unsafe { MonitorFromRect(reference_rect, MONITOR_DEFAULTTONEAREST) };
     let mut metrics = metrics_for_monitor(hmon);
-    metrics.dpi = new_dpi.max(BASELINE_DPI);
+    metrics.dpi = authoritative_dpi.max(BASELINE_DPI);
     compute_placement(metrics, width_dip, height_dip)
 }
 
@@ -279,5 +280,66 @@ mod tests {
         assert_eq!(p.height, 100);
         assert_eq!(p.x, 100);
         assert_eq!(p.y, 100);
+    }
+
+    #[test]
+    fn placement_for_dpi_change_uses_authoritative_dpi() {
+        let suggested = RECT {
+            left: 0,
+            top: 0,
+            right: 800,
+            bottom: 600,
+        };
+        let p = placement_for_dpi_change(&suggested, 144, 680, 98);
+        let hmon = unsafe { MonitorFromRect(&suggested, MONITOR_DEFAULTTONEAREST) };
+        let monitor_metrics = metrics_for_monitor(hmon);
+        let expected = compute_placement(
+            MonitorMetrics {
+                work_area: monitor_metrics.work_area,
+                dpi: 144,
+            },
+            680,
+            98,
+        );
+        assert_eq!(p, expected);
+        assert_eq!(p.dpi, 144);
+    }
+
+    #[test]
+    fn metrics_for_monitor_queries_effective_dpi_under_per_monitor_v2_thread() {
+        use windows::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+            SetThreadDpiAwarenessContext,
+        };
+
+        struct RestoreDpiContext(DPI_AWARENESS_CONTEXT);
+        impl Drop for RestoreDpiContext {
+            fn drop(&mut self) {
+                unsafe {
+                    SetThreadDpiAwarenessContext(self.0);
+                }
+            }
+        }
+
+        let previous =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let _restore = RestoreDpiContext(previous);
+
+        let hmon = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTONEAREST) };
+        let metrics = metrics_for_monitor(hmon);
+        assert!(metrics.dpi >= BASELINE_DPI);
+        assert!(metrics.work_area.right > metrics.work_area.left);
+        assert!(metrics.work_area.bottom > metrics.work_area.top);
+
+        let mut dpi_x = 0u32;
+        let mut dpi_y = 0u32;
+        let ok =
+            unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &raw mut dpi_x, &raw mut dpi_y) }
+                .is_ok();
+        if ok && dpi_x != 0 {
+            assert_eq!(metrics.dpi, dpi_x);
+        } else {
+            assert_eq!(metrics.dpi, BASELINE_DPI);
+        }
     }
 }
