@@ -51,7 +51,7 @@ const CLASS_NAME: &str = "RuToys.LauncherWindow";
 
 struct WindowState {
     settings: Settings,
-    renderer: LauncherRenderer,
+    renderer: Option<LauncherRenderer>,
     input: SearchInput,
     visible: bool,
     caret_visible: bool,
@@ -96,10 +96,9 @@ impl LauncherWindow {
             TOTAL_LAUNCHER_HEIGHT_DIP,
         );
 
-        let renderer = LauncherRenderer::new(placement.dpi)?;
         let state = Rc::new(RefCell::new(WindowState {
             settings,
-            renderer,
+            renderer: None,
             input: SearchInput::new(),
             visible: false,
             caret_visible: true,
@@ -363,17 +362,35 @@ unsafe extern "system" fn wnd_proc(
                 let clear_hovered = st.clear_hovered;
                 let hotkey = st.settings.hotkey.clone();
                 let input_snapshot = st.input.clone();
-                if let Err(err) = st.renderer.paint(
-                    hdc,
-                    client,
-                    dpi,
-                    palette,
-                    &input_snapshot,
-                    caret_visible,
-                    clear_hovered,
-                    &hotkey,
-                ) {
-                    warn!(error = %err, "Direct2D paint failed");
+                let renderer_ok = if st.renderer.is_none() {
+                    match LauncherRenderer::new(dpi) {
+                        Ok(r) => {
+                            st.renderer = Some(r);
+                            true
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "Failed to initialize Direct2D renderer");
+                            false
+                        }
+                    }
+                } else {
+                    true
+                };
+                if renderer_ok {
+                    if let Some(renderer) = st.renderer.as_mut() {
+                        if let Err(err) = renderer.paint(
+                            hdc,
+                            client,
+                            dpi,
+                            palette,
+                            &input_snapshot,
+                            caret_visible,
+                            clear_hovered,
+                            &hotkey,
+                        ) {
+                            warn!(error = %err, "Direct2D paint failed");
+                        }
+                    }
                 }
             }
             unsafe {
@@ -423,7 +440,9 @@ unsafe extern "system" fn wnd_proc(
             let (width_dip, height_dip) = {
                 let mut st = state.borrow_mut();
                 st.current_dpi = new_dpi.max(96);
-                st.renderer.set_dpi(st.current_dpi);
+                if let Some(renderer) = st.renderer.as_ref() {
+                    renderer.set_dpi(st.current_dpi);
+                }
                 (st.settings.launcher_width_dip, TOTAL_LAUNCHER_HEIGHT_DIP)
             };
             if !suggested.is_null() {
@@ -558,10 +577,11 @@ unsafe extern "system" fn wnd_proc(
             let (x_dip, y_dip) = lparam_to_dip(lparam, state.borrow().current_dpi);
             let mut st = state.borrow_mut();
             let width_dip = st.settings.launcher_width_dip as f32;
+            let has_text = !st.input.is_empty();
             let hovered = st
                 .renderer
-                .hit_test(x_dip, y_dip, width_dip, !st.input.is_empty())
-                == HitZone::ClearButton;
+                .as_ref()
+                .is_some_and(|r| r.hit_test(x_dip, y_dip, width_dip, has_text) == HitZone::ClearButton);
             if hovered != st.clear_hovered {
                 st.clear_hovered = hovered;
                 drop(st);
@@ -576,12 +596,11 @@ unsafe extern "system" fn wnd_proc(
             let (x_dip, y_dip) = lparam_to_dip(lparam, state.borrow().current_dpi);
             let zone = {
                 let st = state.borrow();
-                st.renderer.hit_test(
-                    x_dip,
-                    y_dip,
-                    st.settings.launcher_width_dip as f32,
-                    !st.input.is_empty(),
-                )
+                let width_dip = st.settings.launcher_width_dip as f32;
+                let has_text = !st.input.is_empty();
+                st.renderer
+                    .as_ref()
+                    .map_or(HitZone::Outside, |r| r.hit_test(x_dip, y_dip, width_dip, has_text))
             };
             match zone {
                 HitZone::ClearButton => {
@@ -594,7 +613,9 @@ unsafe extern "system" fn wnd_proc(
                     let shift = is_key_down(VK_SHIFT.0);
                     let offset = {
                         let st = state.borrow();
-                        st.renderer.hit_test_text_offset(&st.input, x_dip)
+                        st.renderer
+                            .as_ref()
+                            .map_or_else(|| st.input.cursor_utf16(), |r| r.hit_test_text_offset(&st.input, x_dip))
                     };
                     let outcome = state.borrow_mut().input.set_cursor_utf16(offset, shift);
                     if outcome.needs_repaint {

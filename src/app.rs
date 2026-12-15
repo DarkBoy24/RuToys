@@ -16,7 +16,7 @@ use crate::launcher::hotkey::{LAUNCHER_HOTKEY_ID, RegisteredHotkey};
 use crate::launcher::window::{LauncherWindow, WM_APP_WAKE};
 use crate::settings::storage::{default_settings_path, load_or_create};
 use crate::system::single_instance::{AcquireOutcome, PrimaryInstance};
-use crate::utils::current_memory_stats;
+use crate::utils::{current_memory_stats, trim_working_set};
 
 const SMOKE_EXIT_TIMER_ID: usize = 99;
 
@@ -91,16 +91,20 @@ pub fn run(options: RunOptions) -> Result<(), String> {
         }
     };
 
+    if options.start_hidden {
+        if settings.trim_memory_on_hide {
+            trim_working_set();
+        }
+    } else {
+        window.show();
+    }
+
     if let Some(mem) = current_memory_stats() {
         info!(
             idle_ws_mb = format_args!("{:.2}", mem.working_set_bytes as f64 / (1024.0 * 1024.0)),
             idle_private_mb = format_args!("{:.2}", mem.private_bytes as f64 / (1024.0 * 1024.0)),
             "RuToys initialized"
         );
-    }
-
-    if !options.start_hidden {
-        window.show();
     }
 
     if let Some(duration) = options.smoke_exit_after {
