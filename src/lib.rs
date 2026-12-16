@@ -2,6 +2,8 @@
 
 pub mod app;
 pub mod launcher;
+pub mod providers;
+pub mod search;
 pub mod settings;
 pub mod system;
 pub mod utils;

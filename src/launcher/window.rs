@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 use tracing::{debug, info, warn};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -11,34 +12,41 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmExtendFrameIntoClientArea,
     DwmSetWindowAttribute,
 };
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, EndPaint, InvalidateRect, MONITOR_DEFAULTTONEAREST, MonitorFromWindow, PAINTSTRUCT,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_A, VK_BACK, VK_C, VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT,
-    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_V, VK_X,
+    GetKeyState, VK_A, VK_BACK, VK_C, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME,
+    VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP, VK_V, VK_X,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, HTCLIENT, IDC_ARROW, KillTimer,
-    LoadCursorW, PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, UNICODE_NOCHAR,
-    UnregisterClassW, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
-    WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_SETFOCUS, WM_TIMER, WM_UNICHAR,
-    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    DestroyWindow, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, GetWindowRect, HTCLIENT,
+    IDC_ARROW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE,
+    SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, UNICODE_NOCHAR, UnregisterClassW, WA_INACTIVE,
+    WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_HOTKEY,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT,
+    WM_SETFOCUS, WM_TIMER, WM_UNICHAR, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
+use crate::launcher::actions::{ActionOutcome, execute_action};
 use crate::launcher::hotkey::LAUNCHER_HOTKEY_ID;
 use crate::launcher::input::{InputOutcome, SearchInput};
 use crate::launcher::renderer::{
-    HitZone, LauncherRenderer, TOTAL_LAUNCHER_HEIGHT_DIP, ThemePalette,
+    HitZone, LauncherRenderer, TOTAL_LAUNCHER_HEIGHT_DIP, ThemePalette, launcher_height_dip,
 };
+use crate::launcher::results::ResultSelection;
+use crate::providers::applications::ApplicationIndex;
+use crate::search::engine::{SearchEngine, SearchEvent};
+use crate::search::result::{ResultKind, SearchResult};
 use crate::settings::{BackdropMode, Settings, ThemeMode};
 use crate::system::monitor::{
-    BASELINE_DPI, active_monitor_metrics, compute_placement, placement_for_dpi_change, px_to_dip,
-    window_dpi,
+    BASELINE_DPI, active_monitor_metrics, compute_placement, dip_to_px, metrics_for_monitor,
+    placement_for_dpi_change, px_to_dip, window_dpi,
 };
 use crate::utils::{
     copy_text_to_clipboard, current_memory_stats, is_windows_dark_mode, read_text_from_clipboard,
@@ -46,6 +54,10 @@ use crate::utils::{
 };
 
 pub const WM_APP_WAKE: u32 = WM_APP + 1;
+/// Posted by the search engine wake callback when events are ready to drain.
+pub const WM_APP_SEARCH_UPDATE: u32 = WM_APP + 2;
+/// Posted by the application index background refresh when a new snapshot is ready.
+pub const WM_APP_INDEX_READY: u32 = WM_APP + 3;
 const CARET_TIMER_ID: usize = 1;
 const CARET_BLINK_MS: u32 = 530;
 const CLASS_NAME: &str = "RuToys.LauncherWindow";
@@ -60,6 +72,14 @@ struct WindowState {
     current_dpi: u32,
     dwm_backdrop_supported: bool,
     ncdestroy_reclaimed: bool,
+    engine: Option<Arc<SearchEngine>>,
+    app_index: Option<Arc<ApplicationIndex>>,
+    results: Vec<SearchResult>,
+    result_selection: ResultSelection,
+    pending_search: bool,
+    search_generation: u64,
+    /// Generation that produced the currently displayed results.
+    results_generation: u64,
 }
 
 /// Owns the hidden-by-default floating Win32 launcher window and its Direct2D renderer.
@@ -116,6 +136,13 @@ impl LauncherWindow {
             current_dpi: placement.dpi,
             dwm_backdrop_supported: false,
             ncdestroy_reclaimed: false,
+            engine: None,
+            app_index: None,
+            results: Vec::new(),
+            result_selection: ResultSelection::new(),
+            pending_search: false,
+            search_generation: 0,
+            results_generation: 0,
         }));
 
         let raw_state = Rc::into_raw(Rc::clone(&state));
@@ -190,6 +217,78 @@ impl LauncherWindow {
         self.state.borrow().current_dpi
     }
 
+    /// Attaches the asynchronous search engine and optional application index.
+    /// Called once by `app::run`; Phase 1 style window creation without an engine
+    /// keeps working unchanged.
+    pub fn attach_search(
+        &self,
+        engine: Arc<SearchEngine>,
+        app_index: Option<Arc<ApplicationIndex>>,
+    ) {
+        {
+            let mut st = self.state.borrow_mut();
+            st.engine = Some(engine);
+            st.app_index = app_index;
+        }
+        if self.is_visible() && !self.state.borrow().input.is_empty() {
+            trigger_search(self.hwnd, &self.state);
+        }
+    }
+
+    pub fn is_search_attached(&self) -> bool {
+        self.state.borrow().engine.is_some()
+    }
+
+    /// Diagnostic helper: number of currently displayed results.
+    pub fn result_count(&self) -> usize {
+        self.state.borrow().results.len()
+    }
+
+    /// Diagnostic helper: currently selected result row index.
+    pub fn selected_result_index(&self) -> usize {
+        self.state.borrow().result_selection.selected()
+    }
+
+    /// Diagnostic helper: clone of the currently selected result.
+    pub fn selected_result(&self) -> Option<SearchResult> {
+        let st = self.state.borrow();
+        st.results.get(st.result_selection.selected()).cloned()
+    }
+
+    /// Diagnostic helper: current query buffer text.
+    pub fn query_text(&self) -> String {
+        self.state.borrow().input.text().to_string()
+    }
+
+    /// Diagnostic/test helper: current window height in DIPs.
+    pub fn window_height_dip(&self) -> u32 {
+        let mut rect = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.hwnd, &raw mut rect);
+        }
+        let dpi = window_dpi(self.hwnd);
+        px_to_dip(rect.bottom - rect.top, dpi).round().max(0.0) as u32
+    }
+
+    /// Diagnostic/test helper: synchronously publishes a result snapshot as if it
+    /// arrived from the search engine. Used by UI navigation tests.
+    #[doc(hidden)]
+    pub fn inject_results_for_test(&self, results: Vec<SearchResult>) {
+        {
+            let mut st = self.state.borrow_mut();
+            let len = results.len();
+            st.results = results;
+            st.result_selection.sync_len(len);
+            st.pending_search = false;
+            st.search_generation = st.engine.as_ref().map_or(0, |e| e.current_generation());
+            st.results_generation = st.search_generation;
+        }
+        sync_window_height(self.hwnd, &self.state);
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
     /// Shows and focuses the launcher centered on the active monitor.
     pub fn show(&self) {
         show_from_proc(self.hwnd, &self.state);
@@ -217,10 +316,7 @@ impl Drop for LauncherWindow {
                 let _ = KillTimer(Some(self.hwnd), CARET_TIMER_ID);
                 let _ = DestroyWindow(self.hwnd);
             }
-            let _ = UnregisterClassW(
-                PCWSTR(self.class_name_wide.as_ptr()),
-                Some(self.hinstance),
-            );
+            let _ = UnregisterClassW(PCWSTR(self.class_name_wide.as_ptr()), Some(self.hinstance));
         }
     }
 }
@@ -335,6 +431,10 @@ unsafe extern "system" fn wnd_proc(
                 let clear_hovered = st.clear_hovered;
                 let hotkey = st.settings.hotkey.clone();
                 let input_snapshot = st.input.clone();
+                let results_snapshot = st.results.clone();
+                let selected = st.result_selection.selected();
+                let scroll_offset = st.result_selection.scroll_offset();
+                let pending = st.pending_search;
                 let renderer_ok = if st.renderer.is_none() {
                     match LauncherRenderer::new(dpi) {
                         Ok(r) => {
@@ -360,6 +460,10 @@ unsafe extern "system" fn wnd_proc(
                             caret_visible,
                             clear_hovered,
                             &hotkey,
+                            &results_snapshot,
+                            selected,
+                            scroll_offset,
+                            pending,
                         ) {
                             warn!(error = %err, "Direct2D paint failed");
                         }
@@ -381,6 +485,22 @@ unsafe extern "system" fn wnd_proc(
 
         WM_APP_WAKE => {
             show_from_proc(hwnd, state);
+            LRESULT(0)
+        }
+
+        WM_APP_SEARCH_UPDATE => {
+            drain_search_events(hwnd, state);
+            LRESULT(0)
+        }
+
+        WM_APP_INDEX_READY => {
+            let should_search = {
+                let st = state.borrow();
+                st.visible && !st.input.is_empty() && st.engine.is_some()
+            };
+            if should_search {
+                trigger_search(hwnd, state);
+            }
             LRESULT(0)
         }
 
@@ -410,20 +530,24 @@ unsafe extern "system" fn wnd_proc(
         WM_DPICHANGED => {
             let new_dpi = ((wparam.0 & 0xFFFF) as u32).max(BASELINE_DPI);
             let suggested = lparam.0 as *const RECT;
-            let (width_dip, is_visible) = {
+            let (width_dip, height_dip, is_visible) = {
                 let mut st = state.borrow_mut();
                 st.current_dpi = new_dpi;
                 if let Some(renderer) = st.renderer.as_ref() {
                     renderer.set_dpi(new_dpi);
                 }
-                (st.settings.launcher_width_dip, st.visible)
+                (
+                    st.settings.launcher_width_dip,
+                    launcher_height_dip(st.results.len()),
+                    st.visible,
+                )
             };
             if is_visible && !suggested.is_null() {
                 let placement = placement_for_dpi_change(
                     unsafe { &*suggested },
                     new_dpi,
                     width_dip,
-                    TOTAL_LAUNCHER_HEIGHT_DIP,
+                    height_dip,
                 );
                 unsafe {
                     let _ = SetWindowPos(
@@ -466,8 +590,31 @@ unsafe extern "system" fn wnd_proc(
             }
 
             if vk == VK_RETURN.0 {
-                let query = state.borrow().input.text().to_string();
-                debug!(query_len = query.len(), "Enter pressed in Phase 1 launcher");
+                activate_selected(hwnd, state, ctrl);
+                return LRESULT(0);
+            }
+
+            if vk == VK_DOWN.0 || vk == VK_UP.0 {
+                let changed = {
+                    let mut st = state.borrow_mut();
+                    let len = st.results.len();
+                    if len == 0 {
+                        false
+                    } else {
+                        let before = st.result_selection;
+                        if vk == VK_DOWN.0 {
+                            st.result_selection.move_down(len);
+                        } else {
+                            st.result_selection.move_up(len);
+                        }
+                        st.result_selection != before
+                    }
+                };
+                if changed {
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
                 return LRESULT(0);
             }
 
@@ -523,7 +670,10 @@ unsafe extern "system" fn wnd_proc(
                 outcome = state.borrow_mut().input.move_end(shift);
             }
 
-            if outcome.needs_repaint {
+            if outcome.text_changed {
+                trigger_search(hwnd, state);
+                reset_caret_and_repaint(hwnd, state);
+            } else if outcome.needs_repaint {
                 reset_caret_and_repaint(hwnd, state);
             }
             LRESULT(0)
@@ -532,7 +682,10 @@ unsafe extern "system" fn wnd_proc(
         WM_CHAR => {
             let code_unit = (wparam.0 & 0xFFFF) as u16;
             let outcome = state.borrow_mut().input.push_utf16_unit(code_unit);
-            if outcome.needs_repaint {
+            if outcome.text_changed {
+                trigger_search(hwnd, state);
+                reset_caret_and_repaint(hwnd, state);
+            } else if outcome.needs_repaint {
                 reset_caret_and_repaint(hwnd, state);
             }
             LRESULT(0)
@@ -543,7 +696,10 @@ unsafe extern "system" fn wnd_proc(
                 return LRESULT(1);
             }
             let outcome = state.borrow_mut().input.insert_scalar(wparam.0 as u32);
-            if outcome.needs_repaint {
+            if outcome.text_changed {
+                trigger_search(hwnd, state);
+                reset_caret_and_repaint(hwnd, state);
+            } else if outcome.needs_repaint {
                 reset_caret_and_repaint(hwnd, state);
             }
             LRESULT(0)
@@ -552,16 +708,41 @@ unsafe extern "system" fn wnd_proc(
         WM_MOUSEMOVE => {
             let dpi = window_dpi(hwnd);
             let (x_dip, y_dip) = lparam_to_dip(lparam, dpi);
-            let mut st = state.borrow_mut();
-            st.current_dpi = dpi;
-            let width_dip = st.settings.launcher_width_dip as f32;
-            let has_text = !st.input.is_empty();
-            let hovered = st.renderer.as_ref().is_some_and(|r| {
-                r.hit_test(x_dip, y_dip, width_dip, has_text) == HitZone::ClearButton
-            });
-            if hovered != st.clear_hovered {
-                st.clear_hovered = hovered;
-                drop(st);
+            let zone = {
+                let mut st = state.borrow_mut();
+                st.current_dpi = dpi;
+                let width_dip = st.settings.launcher_width_dip as f32;
+                let has_text = !st.input.is_empty();
+                let result_count = st.results.len();
+                let scroll_offset = st.result_selection.scroll_offset();
+                st.renderer.as_ref().map_or(HitZone::Outside, |r| {
+                    r.hit_test(
+                        x_dip,
+                        y_dip,
+                        width_dip,
+                        has_text,
+                        result_count,
+                        scroll_offset,
+                    )
+                })
+            };
+            let mut changed = false;
+            {
+                let mut st = state.borrow_mut();
+                let hovered = zone == HitZone::ClearButton;
+                if hovered != st.clear_hovered {
+                    st.clear_hovered = hovered;
+                    changed = true;
+                }
+                if let HitZone::ResultRow(index) = zone {
+                    let len = st.results.len();
+                    if index < len && st.result_selection.selected() != index {
+                        st.result_selection.select(index, len);
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
@@ -577,14 +758,26 @@ unsafe extern "system" fn wnd_proc(
                 st.current_dpi = dpi;
                 let width_dip = st.settings.launcher_width_dip as f32;
                 let has_text = !st.input.is_empty();
-                st.renderer
-                    .as_ref()
-                    .map_or(HitZone::Outside, |r| r.hit_test(x_dip, y_dip, width_dip, has_text))
+                let result_count = st.results.len();
+                let scroll_offset = st.result_selection.scroll_offset();
+                st.renderer.as_ref().map_or(HitZone::Outside, |r| {
+                    r.hit_test(
+                        x_dip,
+                        y_dip,
+                        width_dip,
+                        has_text,
+                        result_count,
+                        scroll_offset,
+                    )
+                })
             };
             match zone {
                 HitZone::ClearButton => {
                     let outcome = state.borrow_mut().input.clear();
-                    if outcome.needs_repaint {
+                    if outcome.text_changed {
+                        trigger_search(hwnd, state);
+                        reset_caret_and_repaint(hwnd, state);
+                    } else if outcome.needs_repaint {
                         reset_caret_and_repaint(hwnd, state);
                     }
                 }
@@ -601,6 +794,14 @@ unsafe extern "system" fn wnd_proc(
                     if outcome.needs_repaint {
                         reset_caret_and_repaint(hwnd, state);
                     }
+                }
+                HitZone::ResultRow(index) => {
+                    {
+                        let mut st = state.borrow_mut();
+                        let len = st.results.len();
+                        st.result_selection.select(index, len);
+                    }
+                    activate_selected(hwnd, state, false);
                 }
                 HitZone::Outside => {}
             }
@@ -653,6 +854,207 @@ fn reset_caret_and_repaint(hwnd: HWND, state: &RefCell<WindowState>) {
     }
 }
 
+/// Starts a search for the current input text, invalidating and cancelling any
+/// previous generation. Previous results stay on screen only while the next
+/// snapshot is pending (Enter is ignored meanwhile) so the panel does not
+/// collapse and re-expand on every keystroke; an empty query clears immediately.
+fn trigger_search(hwnd: HWND, state: &RefCell<WindowState>) {
+    let (text, engine) = {
+        let st = state.borrow();
+        (st.input.text().to_string(), st.engine.clone())
+    };
+    let trimmed_empty = text.trim().is_empty();
+    {
+        let mut st = state.borrow_mut();
+        st.result_selection.reset();
+        if let Some(engine) = engine {
+            st.search_generation = engine.search(&text);
+            if trimmed_empty {
+                st.results.clear();
+                st.pending_search = false;
+            } else {
+                st.pending_search = true;
+            }
+        } else {
+            st.results.clear();
+            st.search_generation = 0;
+            st.pending_search = false;
+        }
+    }
+    sync_window_height(hwnd, state);
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+/// Drains queued engine events on the UI thread. Only events matching the latest
+/// generation may update the result list; older-generation events are discarded.
+fn drain_search_events(hwnd: HWND, state: &RefCell<WindowState>) {
+    let engine = state.borrow().engine.clone();
+    let Some(engine) = engine else {
+        return;
+    };
+    let events = engine.drain_events();
+    if events.is_empty() {
+        return;
+    }
+    let mut changed = false;
+    {
+        let mut st = state.borrow_mut();
+        let latest = st.search_generation;
+        for event in events {
+            if event.generation() != latest {
+                continue;
+            }
+            match event {
+                SearchEvent::Results {
+                    generation: event_generation,
+                    results,
+                } => {
+                    let len = results.len();
+                    st.results = results;
+                    st.results_generation = event_generation;
+                    st.result_selection.sync_len(len);
+                    changed = true;
+                }
+                SearchEvent::ProviderFailed {
+                    generation: _,
+                    provider,
+                    message,
+                } => {
+                    warn!(
+                        provider = provider.as_str(),
+                        message = %message,
+                        "Search provider failed"
+                    );
+                }
+                SearchEvent::Finished {
+                    generation: event_generation,
+                } => {
+                    st.pending_search = false;
+                    if st.results_generation != event_generation && !st.results.is_empty() {
+                        // No provider produced a snapshot for this generation; drop the
+                        // previous query's results rather than leaving them on screen.
+                        st.results.clear();
+                        st.result_selection.reset();
+                    }
+                    changed = true;
+                }
+            }
+        }
+    }
+    if changed {
+        sync_window_height(hwnd, state);
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+}
+
+/// Grows or shrinks the window vertically to fit the current result count, keeping
+/// the top-left anchored and clamping the height to the monitor work area.
+fn sync_window_height(hwnd: HWND, state: &RefCell<WindowState>) {
+    let desired_dip = {
+        let st = state.borrow();
+        launcher_height_dip(st.results.len())
+    };
+    let dpi = window_dpi(hwnd);
+    let desired_px = dip_to_px(desired_dip, dpi);
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &raw mut rect) }.is_err() {
+        return;
+    }
+    let current_h = rect.bottom - rect.top;
+    let current_w = rect.right - rect.left;
+    if current_h <= 0 || current_w <= 0 {
+        return;
+    }
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let metrics = metrics_for_monitor(monitor);
+    let min_h = dip_to_px(TOTAL_LAUNCHER_HEIGHT_DIP, dpi);
+    let max_h = (metrics.work_area.bottom - rect.top).max(min_h);
+    let target_h = desired_px.min(max_h).max(min_h);
+    if target_h != current_h {
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                current_w,
+                target_h,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
+/// Activates the currently selected result with Enter or a mouse click.
+/// `insert_into_query` (Ctrl+Enter) inserts a calculator result into the query.
+fn activate_selected(hwnd: HWND, state: &RefCell<WindowState>, insert_into_query: bool) {
+    let result = {
+        let st = state.borrow();
+        if st.pending_search {
+            return;
+        }
+        st.results.get(st.result_selection.selected()).cloned()
+    };
+    let Some(result) = result else {
+        return;
+    };
+    if result.kind == ResultKind::CalculatorError {
+        return;
+    }
+    if insert_into_query && result.kind == ResultKind::Calculator {
+        {
+            let mut st = state.borrow_mut();
+            let _ = st.input.clear();
+            let _ = st.input.insert_str(&result.title);
+        }
+        trigger_search(hwnd, state);
+        reset_caret_and_repaint(hwnd, state);
+        return;
+    }
+
+    let (roots, app_index) = {
+        let st = state.borrow();
+        let roots = st
+            .app_index
+            .as_ref()
+            .map(|index| (*index.roots()).clone())
+            .unwrap_or_default();
+        (roots, st.app_index.clone())
+    };
+    let refresh_closure = app_index.map(|index| {
+        let index = Arc::clone(&index);
+        move || {
+            index.refresh();
+        }
+    });
+    let refresh_ref: Option<&dyn Fn()> = refresh_closure.as_ref().map(|f| f as &dyn Fn());
+    let outcome = execute_action(hwnd, &result.action, &roots, refresh_ref);
+    match outcome {
+        ActionOutcome::Launched | ActionOutcome::Copied | ActionOutcome::CommandExecuted => {
+            hide_from_proc(hwnd, state);
+        }
+        ActionOutcome::NoOp => {}
+        ActionOutcome::Rejected(reason) => {
+            warn!(
+                title = %result.title,
+                reason = %reason,
+                "Result action rejected"
+            );
+        }
+    }
+}
+
+/// Requests the launcher window to close (used by the Quit built-in command).
+pub fn request_quit(hwnd: HWND) {
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+}
+
 fn show_from_proc(hwnd: HWND, state: &RefCell<WindowState>) {
     let start = Instant::now();
     let metrics = active_monitor_metrics();
@@ -661,7 +1063,10 @@ fn show_from_proc(hwnd: HWND, state: &RefCell<WindowState>) {
         st.current_dpi = metrics.dpi;
         st.caret_visible = true;
         st.visible = true;
-        (st.settings.launcher_width_dip, resolve_dark_mode(&st.settings))
+        (
+            st.settings.launcher_width_dip,
+            resolve_dark_mode(&st.settings),
+        )
     };
     apply_dwm_dark_mode(hwnd, dark_mode);
     let placement = compute_placement(metrics, width_dip, TOTAL_LAUNCHER_HEIGHT_DIP);
@@ -691,6 +1096,15 @@ fn show_from_proc(hwnd: HWND, state: &RefCell<WindowState>) {
         }
     }
 
+    // If text was preserved across hide, re-run the search for the current query.
+    let needs_search = {
+        let st = state.borrow();
+        !st.input.is_empty() && st.engine.is_some() && st.results.is_empty()
+    };
+    if needs_search {
+        trigger_search(hwnd, state);
+    }
+
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
     info!(
         appearance_ms = format_args!("{elapsed_ms:.2}"),
@@ -709,11 +1123,20 @@ fn hide_from_proc(hwnd: HWND, state: &RefCell<WindowState>) {
         }
         st.visible = false;
         st.clear_hovered = false;
+        if let Some(engine) = st.engine.as_ref() {
+            engine.cancel_current();
+            st.search_generation = engine.current_generation();
+        }
+        st.results.clear();
+        st.result_selection.reset();
+        st.pending_search = false;
+        st.results_generation = 0;
         if st.settings.clear_on_hide {
             st.input.clear();
         }
         st.settings.trim_memory_on_hide
     };
+    sync_window_height(hwnd, state);
     unsafe {
         let _ = KillTimer(Some(hwnd), CARET_TIMER_ID);
         let _ = ShowWindow(hwnd, SW_HIDE);
@@ -723,7 +1146,8 @@ fn hide_from_proc(hwnd: HWND, state: &RefCell<WindowState>) {
     }
     if let Some(mem) = current_memory_stats() {
         debug!(
-            working_set_mb = format_args!("{:.2}", mem.working_set_bytes as f64 / (1024.0 * 1024.0)),
+            working_set_mb =
+                format_args!("{:.2}", mem.working_set_bytes as f64 / (1024.0 * 1024.0)),
             private_mb = format_args!("{:.2}", mem.private_bytes as f64 / (1024.0 * 1024.0)),
             "Launcher hidden"
         );
@@ -759,7 +1183,10 @@ mod tests {
             &class_name,
             Some(invalid_parent),
         );
-        assert!(res.is_err(), "CreateWindowExW with invalid parent must fail");
+        assert!(
+            res.is_err(),
+            "CreateWindowExW with invalid parent must fail"
+        );
 
         // Re-registering the exact same class name must succeed, proving UnregisterClassW ran.
         let win = LauncherWindow::create_with_options(Settings::default(), &class_name, None)

@@ -1,8 +1,9 @@
 //! Application lifecycle orchestration for RuToys.
 
+use std::sync::Arc;
 use std::time::Duration;
 use tracing::{error, info, warn};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -13,7 +14,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::launcher::hotkey::{LAUNCHER_HOTKEY_ID, RegisteredHotkey};
-use crate::launcher::window::{LauncherWindow, WM_APP_WAKE};
+use crate::launcher::window::{
+    LauncherWindow, WM_APP_INDEX_READY, WM_APP_SEARCH_UPDATE, WM_APP_WAKE,
+};
+use crate::providers::{
+    ApplicationIndex, ApplicationProvider, CalculatorProvider, CommandProvider, SettingsProvider,
+};
+use crate::search::{EngineConfig, SearchEngine, SearchProvider};
 use crate::settings::storage::{default_settings_path, load_or_create};
 use crate::system::single_instance::{AcquireOutcome, PrimaryInstance};
 use crate::utils::{current_memory_stats, trim_working_set};
@@ -78,6 +85,28 @@ pub fn run(options: RunOptions) -> Result<(), String> {
     let window = LauncherWindow::create(settings.clone())
         .map_err(|e| format!("failed to create launcher window: {e}"))?;
     let hwnd = window.hwnd();
+    let hwnd_bits = hwnd.0 as usize;
+
+    // Phase 2: application cache + multi-threaded search engine.
+    let app_index = Arc::new(ApplicationIndex::new());
+    app_index.set_on_ready(Arc::new(move || {
+        post_window_message(hwnd_bits, WM_APP_INDEX_READY);
+    }));
+    let providers: Vec<Arc<dyn SearchProvider>> = vec![
+        Arc::new(ApplicationProvider::new(Arc::clone(&app_index))),
+        Arc::new(CalculatorProvider),
+        Arc::new(SettingsProvider),
+        Arc::new(CommandProvider),
+    ];
+    let engine = Arc::new(SearchEngine::new(
+        providers,
+        EngineConfig::default(),
+        Some(Arc::new(move || {
+            post_window_message(hwnd_bits, WM_APP_SEARCH_UPDATE);
+        })),
+    ));
+    window.attach_search(Arc::clone(&engine), Some(Arc::clone(&app_index)));
+    app_index.refresh();
 
     primary.start_ipc_listener(hwnd);
 
@@ -130,6 +159,16 @@ pub fn run(options: RunOptions) -> Result<(), String> {
 
     info!("RuToys exited cleanly");
     Ok(())
+}
+
+fn post_window_message(hwnd_bits: usize, message: u32) {
+    if hwnd_bits == 0 {
+        return;
+    }
+    let hwnd = HWND(hwnd_bits as *mut core::ffi::c_void);
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), message, WPARAM(0), LPARAM(0));
+    }
 }
 
 fn run_message_loop(hwnd: HWND, smoke_timer_enabled: bool) -> Result<(), String> {

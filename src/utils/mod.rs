@@ -34,7 +34,8 @@ pub fn from_wide_null(wide: &[u16]) -> String {
     String::from_utf16_lossy(&wide[..len])
 }
 
-fn known_folder_path(folder_id: &GUID) -> Option<PathBuf> {
+/// Resolves a Windows Known Folder GUID to a filesystem path.
+pub fn known_folder_path(folder_id: &GUID) -> Option<PathBuf> {
     unsafe {
         let raw = SHGetKnownFolderPath(folder_id, KF_FLAG_DEFAULT, None).ok()?;
         let path = raw.to_string().ok().map(PathBuf::from);

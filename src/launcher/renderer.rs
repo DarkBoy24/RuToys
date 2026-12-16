@@ -19,22 +19,68 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::HDC;
+use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx};
 use windows::core::w;
 use windows_numerics::Vector2;
 
+use crate::launcher::icons::IconCache;
 use crate::launcher::input::SearchInput;
+use crate::search::result::{ProviderId, ResultKind, SearchResult};
 use crate::settings::BackdropMode;
-use crate::system::monitor::{BASELINE_DPI, px_to_dip};
+use crate::system::monitor::{BASELINE_DPI, dpi_scale, px_to_dip};
 
-/// Logical DIP dimensions of the Phase 1 launcher bar.
+/// Logical DIP dimensions of the collapsed launcher bar.
 pub const SEARCH_ROW_HEIGHT_DIP: f32 = 64.0;
 pub const FOOTER_HEIGHT_DIP: f32 = 34.0;
 pub const TOTAL_LAUNCHER_HEIGHT_DIP: u32 = 98;
+
+/// Maximum number of result rows visible at once; additional rows scroll.
+pub const MAX_VISIBLE_RESULTS: usize = 6;
+/// Height of one result row in DIPs.
+pub const RESULT_ROW_HEIGHT_DIP: f32 = 46.0;
+/// Padding above/below the result rows in DIPs.
+pub const RESULTS_PANEL_TOP_PAD_DIP: f32 = 4.0;
+pub const RESULTS_PANEL_BOTTOM_PAD_DIP: f32 = 6.0;
 
 const PADDING_X: f32 = 18.0;
 const ICON_BOX_WIDTH: f32 = 28.0;
 const TEXT_LEFT: f32 = PADDING_X + ICON_BOX_WIDTH + 10.0;
 const CLEAR_BTN_SIZE: f32 = 24.0;
+const RESULT_ICON_LEFT: f32 = PADDING_X + 2.0;
+const RESULT_ICON_SIZE: f32 = 24.0;
+const RESULT_TEXT_LEFT: f32 = RESULT_ICON_LEFT + RESULT_ICON_SIZE + 12.0;
+const RESULT_BADGE_WIDTH: f32 = 46.0;
+const RESULT_BADGE_HEIGHT: f32 = 18.0;
+
+/// Height of the results panel in DIPs for `result_count` results.
+pub fn results_panel_height_dip(result_count: usize) -> f32 {
+    if result_count == 0 {
+        0.0
+    } else {
+        let rows = result_count.min(MAX_VISIBLE_RESULTS) as f32;
+        RESULTS_PANEL_TOP_PAD_DIP + RESULTS_PANEL_BOTTOM_PAD_DIP + rows * RESULT_ROW_HEIGHT_DIP
+    }
+}
+
+/// Total window height in DIPs for a given result count (collapsed bar = 98 DIP).
+pub fn launcher_height_dip(result_count: usize) -> u32 {
+    (TOTAL_LAUNCHER_HEIGHT_DIP as f32 + results_panel_height_dip(result_count)).round() as u32
+}
+
+/// Top DIP coordinate of a visible row (relative to the result list, not scroll offset).
+pub fn result_row_top_dip(list_row: usize) -> f32 {
+    SEARCH_ROW_HEIGHT_DIP + RESULTS_PANEL_TOP_PAD_DIP + list_row as f32 * RESULT_ROW_HEIGHT_DIP
+}
+
+fn provider_badge(provider: ProviderId, kind: ResultKind) -> &'static str {
+    match (provider, kind) {
+        (_, ResultKind::Calculator | ResultKind::CalculatorError) => "CALC",
+        (_, ResultKind::Settings) => "SET",
+        (_, ResultKind::Command) => "CMD",
+        (ProviderId::APPLICATIONS, _) => "APP",
+        _ => "APP",
+    }
+}
 
 /// Color palette resolved for dark/light mode and backdrop translucency.
 #[derive(Debug, Clone, Copy)]
@@ -176,6 +222,8 @@ impl ThemePalette {
 pub enum HitZone {
     SearchInput,
     ClearButton,
+    /// Zero-based index into the full result list (already includes scroll offset).
+    ResultRow(usize),
     Outside,
 }
 
@@ -187,7 +235,10 @@ pub struct LauncherRenderer {
     input_format: IDWriteTextFormat,
     footer_format: IDWriteTextFormat,
     badge_format: IDWriteTextFormat,
+    result_title_format: IDWriteTextFormat,
+    result_subtitle_format: IDWriteTextFormat,
     scroll_x_dip: f32,
+    icon_cache: IconCache,
 }
 
 impl LauncherRenderer {
@@ -220,6 +271,10 @@ impl LauncherRenderer {
         let input_format = create_text_format(&dwrite_factory, 19.0, DWRITE_FONT_WEIGHT_NORMAL)?;
         let footer_format = create_text_format(&dwrite_factory, 12.0, DWRITE_FONT_WEIGHT_NORMAL)?;
         let badge_format = create_text_format(&dwrite_factory, 11.5, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
+        let result_title_format =
+            create_text_format(&dwrite_factory, 14.5, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
+        let result_subtitle_format =
+            create_text_format(&dwrite_factory, 11.5, DWRITE_FONT_WEIGHT_NORMAL)?;
 
         Ok(Self {
             _d2d_factory: d2d_factory,
@@ -228,8 +283,16 @@ impl LauncherRenderer {
             input_format,
             footer_format,
             badge_format,
+            result_title_format,
+            result_subtitle_format,
             scroll_x_dip: 0.0,
+            icon_cache: IconCache::new(),
         })
+    }
+
+    /// Number of cached shell icons (diagnostic/test hook).
+    pub fn cached_icon_count(&self) -> usize {
+        self.icon_cache.len()
     }
 
     pub fn set_dpi(&self, dpi: u32) {
@@ -252,7 +315,15 @@ impl LauncherRenderer {
         }
     }
 
-    pub fn hit_test(&self, x_dip: f32, y_dip: f32, width_dip: f32, has_text: bool) -> HitZone {
+    pub fn hit_test(
+        &self,
+        x_dip: f32,
+        y_dip: f32,
+        width_dip: f32,
+        has_text: bool,
+        result_count: usize,
+        scroll_offset: usize,
+    ) -> HitZone {
         if has_text {
             let clear = Self::clear_button_rect(width_dip);
             if x_dip >= clear.left
@@ -265,6 +336,18 @@ impl LauncherRenderer {
         }
         if (0.0..=SEARCH_ROW_HEIGHT_DIP).contains(&y_dip) {
             return HitZone::SearchInput;
+        }
+        if result_count > 0 && y_dip >= result_row_top_dip(0) {
+            let row_float = (y_dip - result_row_top_dip(0)) / RESULT_ROW_HEIGHT_DIP;
+            if row_float >= 0.0 {
+                let visible = result_count
+                    .saturating_sub(scroll_offset)
+                    .min(MAX_VISIBLE_RESULTS);
+                let row = row_float.floor() as usize;
+                if row < visible {
+                    return HitZone::ResultRow(scroll_offset + row);
+                }
+            }
         }
         HitZone::Outside
     }
@@ -324,6 +407,10 @@ impl LauncherRenderer {
         caret_visible: bool,
         clear_hovered: bool,
         hotkey_label: &str,
+        results: &[SearchResult],
+        selected: usize,
+        scroll_offset: usize,
+        pending: bool,
     ) -> windows::core::Result<()> {
         self.set_dpi(dpi);
         let width_dip = px_to_dip(client_rect.right - client_rect.left, dpi);
@@ -349,12 +436,56 @@ impl LauncherRenderer {
             caret_visible,
             clear_hovered,
             hotkey_label,
+            results,
+            selected,
+            scroll_offset,
+            pending,
         );
 
         unsafe {
             self.render_target.EndDraw(None, None)?;
         }
+        if draw_result.is_ok() {
+            self.draw_result_icons(hdc, client_rect, dpi, results, scroll_offset);
+        }
         draw_result
+    }
+
+    /// Draws cached shell icons onto the GDI DC after Direct2D has finished its frame.
+    fn draw_result_icons(
+        &mut self,
+        hdc: HDC,
+        client_rect: RECT,
+        dpi: u32,
+        results: &[SearchResult],
+        scroll_offset: usize,
+    ) {
+        let visible = results
+            .len()
+            .saturating_sub(scroll_offset)
+            .min(MAX_VISIBLE_RESULTS);
+        if visible == 0 {
+            return;
+        }
+        let scale = dpi_scale(dpi);
+        let size_px = (RESULT_ICON_SIZE * scale).round().max(1.0) as i32;
+        let x_px = client_rect.left + (RESULT_ICON_LEFT * scale).round() as i32;
+        for list_row in 0..visible {
+            let result = &results[scroll_offset + list_row];
+            let Some(key) = result.icon.as_ref() else {
+                continue;
+            };
+            let Some(hicon) = self.icon_cache.get_or_load(key) else {
+                continue;
+            };
+            let row_top = result_row_top_dip(list_row);
+            let y_px = client_rect.top
+                + ((row_top + (RESULT_ROW_HEIGHT_DIP - RESULT_ICON_SIZE) * 0.5) * scale).round()
+                    as i32;
+            unsafe {
+                let _ = DrawIconEx(hdc, x_px, y_px, hicon, size_px, size_px, 0, None, DI_NORMAL);
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -368,6 +499,10 @@ impl LauncherRenderer {
         caret_visible: bool,
         clear_hovered: bool,
         hotkey_label: &str,
+        results: &[SearchResult],
+        selected: usize,
+        scroll_offset: usize,
+        pending: bool,
     ) -> windows::core::Result<()> {
         let rt = &self.render_target;
         let bg_brush = create_brush(rt, palette.bg_tint)?;
@@ -628,7 +763,7 @@ impl LauncherRenderer {
             }
         }
 
-        // Divider + Phase 1 status footer.
+        // Divider below the search box.
         unsafe {
             rt.DrawLine(
                 Vector2 {
@@ -645,9 +780,160 @@ impl LauncherRenderer {
             );
         }
 
+        // Result rows (bounded to MAX_VISIBLE_RESULTS, scrolled by scroll_offset).
+        let visible_results = results
+            .len()
+            .saturating_sub(scroll_offset)
+            .min(MAX_VISIBLE_RESULTS);
+        if visible_results > 0 {
+            let badge_bg_brush = create_brush(rt, palette.badge_bg)?;
+            let badge_left = width_dip - PADDING_X - RESULT_BADGE_WIDTH;
+            let text_right = badge_left - 10.0;
+            let text_width = (text_right - RESULT_TEXT_LEFT).max(60.0);
+            for list_row in 0..visible_results {
+                let result_index = scroll_offset + list_row;
+                let result = &results[result_index];
+                let row_top = result_row_top_dip(list_row);
+                let is_selected = result_index == selected;
+
+                if is_selected {
+                    let highlight = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: 8.0,
+                            top: row_top + 1.0,
+                            right: width_dip - 8.0,
+                            bottom: row_top + RESULT_ROW_HEIGHT_DIP - 1.0,
+                        },
+                        radiusX: 6.0,
+                        radiusY: 6.0,
+                    };
+                    unsafe {
+                        rt.FillRoundedRectangle(&highlight, &selection_brush);
+                    }
+                }
+
+                let icon_top = row_top + (RESULT_ROW_HEIGHT_DIP - RESULT_ICON_SIZE) * 0.5;
+                let icon_rect = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: RESULT_ICON_LEFT,
+                        top: icon_top,
+                        right: RESULT_ICON_LEFT + RESULT_ICON_SIZE,
+                        bottom: icon_top + RESULT_ICON_SIZE,
+                    },
+                    radiusX: 6.0,
+                    radiusY: 6.0,
+                };
+                unsafe {
+                    rt.FillRoundedRectangle(&icon_rect, &badge_bg_brush);
+                }
+
+                let badge_top = row_top + (RESULT_ROW_HEIGHT_DIP - RESULT_BADGE_HEIGHT) * 0.5;
+                let badge_rect = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: badge_left,
+                        top: badge_top,
+                        right: badge_left + RESULT_BADGE_WIDTH,
+                        bottom: badge_top + RESULT_BADGE_HEIGHT,
+                    },
+                    radiusX: 5.0,
+                    radiusY: 5.0,
+                };
+                unsafe {
+                    rt.FillRoundedRectangle(&badge_rect, &badge_bg_brush);
+                }
+                let badge_label = provider_badge(result.provider, result.kind);
+                let badge_text: Vec<u16> = badge_label.encode_utf16().collect();
+                let badge_layout = unsafe {
+                    self.dwrite_factory.CreateTextLayout(
+                        &badge_text,
+                        &self.badge_format,
+                        RESULT_BADGE_WIDTH,
+                        RESULT_BADGE_HEIGHT,
+                    )?
+                };
+                let badge_text_x = badge_left
+                    + (RESULT_BADGE_WIDTH - badge_label.chars().count() as f32 * 6.4) * 0.5;
+                unsafe {
+                    rt.DrawTextLayout(
+                        Vector2 {
+                            x: badge_text_x,
+                            y: badge_top,
+                        },
+                        &badge_layout,
+                        &muted_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    );
+                }
+
+                let title_u16: Vec<u16> = result.title.encode_utf16().collect();
+                let title_layout = unsafe {
+                    self.dwrite_factory.CreateTextLayout(
+                        &title_u16,
+                        &self.result_title_format,
+                        text_width,
+                        21.0,
+                    )?
+                };
+                let subtitle_u16: Vec<u16> = result.subtitle.encode_utf16().collect();
+                let subtitle_layout = unsafe {
+                    self.dwrite_factory.CreateTextLayout(
+                        &subtitle_u16,
+                        &self.result_subtitle_format,
+                        text_width,
+                        17.0,
+                    )?
+                };
+                unsafe {
+                    rt.DrawTextLayout(
+                        Vector2 {
+                            x: RESULT_TEXT_LEFT,
+                            y: row_top + 3.0,
+                        },
+                        &title_layout,
+                        &primary_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    );
+                    rt.DrawTextLayout(
+                        Vector2 {
+                            x: RESULT_TEXT_LEFT,
+                            y: row_top + 24.0,
+                        },
+                        &subtitle_layout,
+                        &muted_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    );
+                }
+            }
+        }
+
+        // Footer divider + status line (always pinned to the bottom 34 DIPs).
+        let footer_top = height_dip - FOOTER_HEIGHT_DIP;
+        unsafe {
+            rt.DrawLine(
+                Vector2 {
+                    x: PADDING_X,
+                    y: footer_top,
+                },
+                Vector2 {
+                    x: width_dip - PADDING_X,
+                    y: footer_top,
+                },
+                &divider_brush,
+                1.0,
+                None,
+            );
+        }
+
         let scale_pct = ((dpi as f32 / 96.0) * 100.0).round() as u32;
+        let engine_status = if pending {
+            "Searching…"
+        } else if results.is_empty() {
+            "Phase 2 Search Ready"
+        } else {
+            "Phase 2 Results"
+        };
         let status = format!(
-            "{hotkey_label} Toggle   ·   Esc Hide   ·   {scale_pct}% DPI ({dpi})   ·   Phase 1 Core Ready"
+            "{hotkey_label} Toggle   ·   Esc Hide   ·   {scale_pct}% DPI ({dpi})   ·   {engine_status}"
         );
         let status_u16: Vec<u16> = status.encode_utf16().collect();
         let status_layout = unsafe {
@@ -662,7 +948,7 @@ impl LauncherRenderer {
             rt.DrawTextLayout(
                 Vector2 {
                     x: PADDING_X,
-                    y: SEARCH_ROW_HEIGHT_DIP,
+                    y: footer_top,
                 },
                 &status_layout,
                 &muted_brush,
@@ -675,7 +961,7 @@ impl LauncherRenderer {
         let badge_rect = D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
                 left: width_dip - PADDING_X - 78.0,
-                top: SEARCH_ROW_HEIGHT_DIP + 6.0,
+                top: footer_top + 6.0,
                 right: width_dip - PADDING_X,
                 bottom: height_dip - 6.0,
             },
