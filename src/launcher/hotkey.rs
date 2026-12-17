@@ -8,6 +8,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 
 pub const LAUNCHER_HOTKEY_ID: i32 = 1;
+/// Alternate hotkey ID used to register a replacement before releasing the old one.
+const REPLACEMENT_HOTKEY_ID: i32 = 101;
+
+/// Restores the default global activation hotkey.
+pub const DEFAULT_HOTKEY: &str = "Alt+Space";
+
+/// Returns a user-facing validation message for `spec`, or `Ok(())` when parseable.
+pub fn validate_hotkey_spec(spec: &str) -> Result<(), String> {
+    HotkeySpec::parse(spec).map(|_| ())
+}
 
 /// Parsed hotkey specification ready for `RegisterHotKey`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +127,15 @@ impl RegisteredHotkey {
         &self.spec_label
     }
 
+    /// Win32 hotkey identifier owned by this registration.
+    pub fn id(&self) -> i32 {
+        self.id
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
     pub fn unregister(&mut self) {
         if self.active {
             if let Err(err) = unsafe { UnregisterHotKey(Some(self.hwnd), self.id) } {
@@ -132,6 +151,107 @@ impl RegisteredHotkey {
 impl Drop for RegisteredHotkey {
     fn drop(&mut self) {
         self.unregister();
+    }
+}
+
+/// Owns the application's active global hotkey and safely applies replacements.
+///
+/// A changed hotkey is first registered under an alternate ID while the previous
+/// hotkey remains active. Only after Win32 confirms the new registration is the
+/// old one released, so a conflict or parse error leaves the working hotkey intact.
+/// RAII cleanup is preserved through [`RegisteredHotkey`]'s `Drop` implementation.
+pub struct HotkeyManager {
+    hwnd: HWND,
+    current: Option<RegisteredHotkey>,
+    last_error: Option<String>,
+}
+
+impl HotkeyManager {
+    pub fn new(hwnd: HWND) -> Self {
+        Self {
+            hwnd,
+            current: None,
+            last_error: None,
+        }
+    }
+
+    /// Registers the initial hotkey. Failure is stored in `last_error` and leaves
+    /// the manager without an active global hotkey (IPC wake still works).
+    pub fn register_initial(&mut self, spec: &str) -> Result<(), String> {
+        match RegisteredHotkey::register(self.hwnd, LAUNCHER_HOTKEY_ID, spec) {
+            Ok(hk) => {
+                self.current = Some(hk);
+                self.last_error = None;
+                Ok(())
+            }
+            Err(err) => {
+                self.last_error = Some(err.clone());
+                Err(err)
+            }
+        }
+    }
+
+    /// Validates and applies a new hotkey spec with rollback on failure.
+    pub fn apply(&mut self, spec: &str) -> Result<(), String> {
+        let trimmed = spec.trim();
+        let parsed = match HotkeySpec::parse(trimmed) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                self.last_error = Some(err.clone());
+                return Err(err);
+            }
+        };
+
+        if let Some(current) = self.current.as_ref() {
+            if let Ok(existing) = HotkeySpec::parse(current.label()) {
+                if existing == parsed {
+                    self.last_error = None;
+                    return Ok(());
+                }
+            }
+        }
+
+        let replacement_id = if self.current.as_ref().map(|hk| hk.id()) == Some(REPLACEMENT_HOTKEY_ID)
+        {
+            LAUNCHER_HOTKEY_ID
+        } else {
+            REPLACEMENT_HOTKEY_ID
+        };
+
+        match RegisteredHotkey::register(self.hwnd, replacement_id, trimmed) {
+            Ok(replacement) => {
+                // Replacing the Option drops the previous registration (UnregisterHotKey).
+                self.current = Some(replacement);
+                self.last_error = None;
+                Ok(())
+            }
+            Err(err) => {
+                // The previous hotkey was never released and remains active.
+                self.last_error = Some(err.clone());
+                Err(err)
+            }
+        }
+    }
+
+    pub fn restore_default(&mut self) -> Result<(), String> {
+        self.apply(DEFAULT_HOTKEY)
+    }
+
+    pub fn current_label(&self) -> Option<&str> {
+        self.current.as_ref().map(RegisteredHotkey::label)
+    }
+
+    pub fn is_registered(&self) -> bool {
+        self.current.is_some()
+    }
+
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    /// Explicitly releases the current hotkey (idempotent; Drop also releases it).
+    pub fn unregister(&mut self) {
+        self.current = None;
     }
 }
 

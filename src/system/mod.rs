@@ -2,3 +2,5 @@
 
 pub mod monitor;
 pub mod single_instance;
+pub mod startup;
+pub mod tray;
