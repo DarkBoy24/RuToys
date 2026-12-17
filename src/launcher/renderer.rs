@@ -76,8 +76,14 @@ fn provider_badge(provider: ProviderId, kind: ResultKind) -> &'static str {
     match (provider, kind) {
         (_, ResultKind::Calculator | ResultKind::CalculatorError) => "CALC",
         (_, ResultKind::Settings) => "SET",
+        (_, ResultKind::SettingsEdit) => "EDIT",
         (_, ResultKind::Command) => "CMD",
+        (_, ResultKind::File) => "FILE",
+        (_, ResultKind::Folder) => "DIR",
+        (_, ResultKind::Web) => "WEB",
         (ProviderId::APPLICATIONS, _) => "APP",
+        (ProviderId::FILES, _) => "FILE",
+        (ProviderId::WEB, _) => "WEB",
         _ => "APP",
     }
 }
@@ -411,6 +417,9 @@ impl LauncherRenderer {
         selected: usize,
         scroll_offset: usize,
         pending: bool,
+        file_status: Option<&str>,
+        feedback: Option<&str>,
+        feedback_is_error: bool,
     ) -> windows::core::Result<()> {
         self.set_dpi(dpi);
         let width_dip = px_to_dip(client_rect.right - client_rect.left, dpi);
@@ -440,6 +449,9 @@ impl LauncherRenderer {
             selected,
             scroll_offset,
             pending,
+            file_status,
+            feedback,
+            feedback_is_error,
         );
 
         unsafe {
@@ -503,6 +515,9 @@ impl LauncherRenderer {
         selected: usize,
         scroll_offset: usize,
         pending: bool,
+        file_status: Option<&str>,
+        feedback: Option<&str>,
+        feedback_is_error: bool,
     ) -> windows::core::Result<()> {
         let rt = &self.render_target;
         let bg_brush = create_brush(rt, palette.bg_tint)?;
@@ -928,12 +943,19 @@ impl LauncherRenderer {
         let engine_status = if pending {
             "Searching…"
         } else if results.is_empty() {
-            "Phase 2 Search Ready"
+            "Search Ready"
         } else {
-            "Phase 2 Results"
+            "Results"
+        };
+        let detail = if let Some(message) = feedback {
+            message.to_string()
+        } else if let Some(index_status) = file_status {
+            format!("{index_status} · {engine_status}")
+        } else {
+            engine_status.to_string()
         };
         let status = format!(
-            "{hotkey_label} Toggle   ·   Esc Hide   ·   {scale_pct}% DPI ({dpi})   ·   {engine_status}"
+            "{hotkey_label} Toggle   ·   Esc Hide   ·   {detail}   ·   {scale_pct}% DPI ({dpi})"
         );
         let status_u16: Vec<u16> = status.encode_utf16().collect();
         let status_layout = unsafe {
@@ -944,6 +966,11 @@ impl LauncherRenderer {
                 FOOTER_HEIGHT_DIP,
             )?
         };
+        let status_brush = if feedback_is_error {
+            &primary_brush
+        } else {
+            &muted_brush
+        };
         unsafe {
             rt.DrawTextLayout(
                 Vector2 {
@@ -951,7 +978,7 @@ impl LauncherRenderer {
                     y: footer_top,
                 },
                 &status_layout,
-                &muted_brush,
+                status_brush,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
             );
         }

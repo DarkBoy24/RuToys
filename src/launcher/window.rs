@@ -33,7 +33,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 
-use crate::launcher::actions::{ActionOutcome, execute_action};
+use crate::files::service::FileIndexService;
+use crate::launcher::actions::{ActionContext, ActionOutcome, execute_action_with_context};
 use crate::launcher::hotkey::LAUNCHER_HOTKEY_ID;
 use crate::launcher::input::{InputOutcome, SearchInput};
 use crate::launcher::renderer::{
@@ -41,8 +42,9 @@ use crate::launcher::renderer::{
 };
 use crate::launcher::results::ResultSelection;
 use crate::providers::applications::ApplicationIndex;
+use crate::providers::commands::{ConfirmationDecision, ConfirmationState, confirmation_prompt};
 use crate::search::engine::{SearchEngine, SearchEvent};
-use crate::search::result::{ResultKind, SearchResult};
+use crate::search::result::{Action, CommandId, ResultKind, SearchResult};
 use crate::settings::{BackdropMode, Settings, ThemeMode};
 use crate::system::monitor::{
     BASELINE_DPI, active_monitor_metrics, compute_placement, dip_to_px, metrics_for_monitor,
@@ -62,6 +64,12 @@ const CARET_TIMER_ID: usize = 1;
 const CARET_BLINK_MS: u32 = 530;
 const CLASS_NAME: &str = "RuToys.LauncherWindow";
 
+#[derive(Debug, Clone)]
+struct Feedback {
+    text: String,
+    is_error: bool,
+}
+
 struct WindowState {
     settings: Settings,
     renderer: Option<LauncherRenderer>,
@@ -74,12 +82,15 @@ struct WindowState {
     ncdestroy_reclaimed: bool,
     engine: Option<Arc<SearchEngine>>,
     app_index: Option<Arc<ApplicationIndex>>,
+    file_index: Option<Arc<FileIndexService>>,
     results: Vec<SearchResult>,
     result_selection: ResultSelection,
     pending_search: bool,
     search_generation: u64,
     /// Generation that produced the currently displayed results.
     results_generation: u64,
+    feedback: Option<Feedback>,
+    confirmation: ConfirmationState,
 }
 
 /// Owns the hidden-by-default floating Win32 launcher window and its Direct2D renderer.
@@ -138,11 +149,14 @@ impl LauncherWindow {
             ncdestroy_reclaimed: false,
             engine: None,
             app_index: None,
+            file_index: None,
             results: Vec::new(),
             result_selection: ResultSelection::new(),
             pending_search: false,
             search_generation: 0,
             results_generation: 0,
+            feedback: None,
+            confirmation: ConfirmationState::new(),
         }));
 
         let raw_state = Rc::into_raw(Rc::clone(&state));
@@ -235,6 +249,38 @@ impl LauncherWindow {
         }
     }
 
+    /// Attaches the background file-index service for status display and the
+    /// `refresh-files` command.
+    pub fn attach_file_index(&self, service: Arc<FileIndexService>) {
+        self.state.borrow_mut().file_index = Some(service);
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    /// Diagnostic helper: compact file-index status shown in the footer.
+    pub fn file_index_status(&self) -> Option<String> {
+        self.state
+            .borrow()
+            .file_index
+            .as_ref()
+            .map(|service| service.footer_status())
+    }
+
+    /// Diagnostic helper: current footer feedback message, if any.
+    pub fn feedback_text(&self) -> Option<String> {
+        self.state
+            .borrow()
+            .feedback
+            .as_ref()
+            .map(|feedback| feedback.text.clone())
+    }
+
+    /// Diagnostic helper: destructive command currently awaiting confirmation.
+    pub fn confirmation_pending(&self) -> Option<CommandId> {
+        self.state.borrow().confirmation.pending()
+    }
+
     pub fn is_search_attached(&self) -> bool {
         self.state.borrow().engine.is_some()
     }
@@ -282,6 +328,8 @@ impl LauncherWindow {
             st.pending_search = false;
             st.search_generation = st.engine.as_ref().map_or(0, |e| e.current_generation());
             st.results_generation = st.search_generation;
+            st.confirmation.cancel();
+            st.feedback = None;
         }
         sync_window_height(self.hwnd, &self.state);
         unsafe {
@@ -435,6 +483,14 @@ unsafe extern "system" fn wnd_proc(
                 let selected = st.result_selection.selected();
                 let scroll_offset = st.result_selection.scroll_offset();
                 let pending = st.pending_search;
+                let file_status = st
+                    .file_index
+                    .as_ref()
+                    .map(|service| service.footer_status());
+                let (feedback, feedback_is_error) = match st.feedback.as_ref() {
+                    Some(feedback) => (Some(feedback.text.clone()), feedback.is_error),
+                    None => (None, false),
+                };
                 let renderer_ok = if st.renderer.is_none() {
                     match LauncherRenderer::new(dpi) {
                         Ok(r) => {
@@ -464,6 +520,9 @@ unsafe extern "system" fn wnd_proc(
                             selected,
                             scroll_offset,
                             pending,
+                            file_status.as_deref(),
+                            feedback.as_deref(),
+                            feedback_is_error,
                         ) {
                             warn!(error = %err, "Direct2D paint failed");
                         }
@@ -500,6 +559,10 @@ unsafe extern "system" fn wnd_proc(
             };
             if should_search {
                 trigger_search(hwnd, state);
+            } else {
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
             }
             LRESULT(0)
         }
@@ -585,7 +648,23 @@ unsafe extern "system" fn wnd_proc(
             let shift = is_key_down(VK_SHIFT.0);
 
             if vk == VK_ESCAPE.0 {
-                hide_from_proc(hwnd, state);
+                let cancelled = {
+                    let mut st = state.borrow_mut();
+                    if st.confirmation.is_pending() {
+                        st.confirmation.cancel();
+                        st.feedback = None;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if cancelled {
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                } else {
+                    hide_from_proc(hwnd, state);
+                }
                 return LRESULT(0);
             }
 
@@ -611,6 +690,10 @@ unsafe extern "system" fn wnd_proc(
                     }
                 };
                 if changed {
+                    let mut st = state.borrow_mut();
+                    st.confirmation.cancel();
+                    st.feedback = None;
+                    drop(st);
                     unsafe {
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
@@ -738,6 +821,8 @@ unsafe extern "system" fn wnd_proc(
                     let len = st.results.len();
                     if index < len && st.result_selection.selected() != index {
                         st.result_selection.select(index, len);
+                        st.confirmation.cancel();
+                        st.feedback = None;
                         changed = true;
                     }
                 }
@@ -867,6 +952,8 @@ fn trigger_search(hwnd: HWND, state: &RefCell<WindowState>) {
     {
         let mut st = state.borrow_mut();
         st.result_selection.reset();
+        st.confirmation.cancel();
+        st.feedback = None;
         if let Some(engine) = engine {
             st.search_generation = engine.search(&text);
             if trimmed_empty {
@@ -915,6 +1002,8 @@ fn drain_search_events(hwnd: HWND, state: &RefCell<WindowState>) {
                     st.results = results;
                     st.results_generation = event_generation;
                     st.result_selection.sync_len(len);
+                    st.confirmation.cancel();
+                    st.feedback = None;
                     changed = true;
                 }
                 SearchEvent::ProviderFailed {
@@ -990,7 +1079,8 @@ fn sync_window_height(hwnd: HWND, state: &RefCell<WindowState>) {
 }
 
 /// Activates the currently selected result with Enter or a mouse click.
-/// `insert_into_query` (Ctrl+Enter) inserts a calculator result into the query.
+/// `insert_into_query` (Ctrl+Enter) inserts a calculator result into the query or
+/// reveals a file/folder result in Explorer.
 fn activate_selected(hwnd: HWND, state: &RefCell<WindowState>, insert_into_query: bool) {
     let result = {
         let st = state.borrow();
@@ -1016,14 +1106,52 @@ fn activate_selected(hwnd: HWND, state: &RefCell<WindowState>, insert_into_query
         return;
     }
 
-    let (roots, app_index) = {
+    // Ctrl+Enter on a file/folder result reveals it in Explorer instead of opening it.
+    let action = if insert_into_query {
+        match &result.action {
+            Action::OpenFile(path) => Action::OpenContainingFolder(Arc::clone(path)),
+            other => other.clone(),
+        }
+    } else {
+        result.action.clone()
+    };
+
+    // Destructive commands need an explicit second activation. The first Enter
+    // only arms the command and shows a prompt; Esc, typing, moving the selection
+    // or hiding the launcher disarms it. Execution is never triggered by the
+    // keystroke that revealed the command.
+    if let Action::RunCommand(id) = &action {
+        let id = *id;
+        let decision = {
+            let mut st = state.borrow_mut();
+            let decision = st.confirmation.gate(id);
+            if decision == ConfirmationDecision::NeedsConfirmation {
+                st.feedback = Some(Feedback {
+                    text: confirmation_prompt(id)
+                        .unwrap_or("Press Enter again to confirm")
+                        .to_string(),
+                    is_error: false,
+                });
+            } else {
+                st.feedback = None;
+            }
+            decision
+        };
+        if decision == ConfirmationDecision::NeedsConfirmation {
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            return;
+        }
+    }
+    let (roots, app_index, file_index) = {
         let st = state.borrow();
         let roots = st
             .app_index
             .as_ref()
             .map(|index| (*index.roots()).clone())
             .unwrap_or_default();
-        (roots, st.app_index.clone())
+        (roots, st.app_index.clone(), st.file_index.clone())
     };
     let refresh_closure = app_index.map(|index| {
         let index = Arc::clone(&index);
@@ -1032,10 +1160,28 @@ fn activate_selected(hwnd: HWND, state: &RefCell<WindowState>, insert_into_query
         }
     });
     let refresh_ref: Option<&dyn Fn()> = refresh_closure.as_ref().map(|f| f as &dyn Fn());
-    let outcome = execute_action(hwnd, &result.action, &roots, refresh_ref);
+    let refresh_files_closure = file_index.map(|service| {
+        let service = Arc::clone(&service);
+        move || service.refresh()
+    });
+    let refresh_files_ref: Option<&dyn Fn() -> bool> = refresh_files_closure
+        .as_ref()
+        .map(|f| f as &dyn Fn() -> bool);
+    let outcome = execute_action_with_context(
+        hwnd,
+        &action,
+        ActionContext {
+            trusted_roots: &roots,
+            refresh_applications: refresh_ref,
+            refresh_files: refresh_files_ref,
+        },
+    );
     match outcome {
         ActionOutcome::Launched | ActionOutcome::Copied | ActionOutcome::CommandExecuted => {
             hide_from_proc(hwnd, state);
+        }
+        ActionOutcome::Status(message) => {
+            set_feedback(hwnd, state, message, false);
         }
         ActionOutcome::NoOp => {}
         ActionOutcome::Rejected(reason) => {
@@ -1044,7 +1190,15 @@ fn activate_selected(hwnd: HWND, state: &RefCell<WindowState>, insert_into_query
                 reason = %reason,
                 "Result action rejected"
             );
+            set_feedback(hwnd, state, reason, true);
         }
+    }
+}
+
+fn set_feedback(hwnd: HWND, state: &RefCell<WindowState>, text: String, is_error: bool) {
+    state.borrow_mut().feedback = Some(Feedback { text, is_error });
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
     }
 }
 
@@ -1131,6 +1285,8 @@ fn hide_from_proc(hwnd: HWND, state: &RefCell<WindowState>) {
         st.result_selection.reset();
         st.pending_search = false;
         st.results_generation = 0;
+        st.feedback = None;
+        st.confirmation.cancel();
         if st.settings.clear_on_hide {
             st.input.clear();
         }

@@ -84,6 +84,23 @@ pub fn validate_shortcut(path: &Path, roots: &[PathBuf]) -> Result<PathBuf, Laun
     Ok(canonical)
 }
 
+/// Validates an existing filesystem target for opening from a file search result.
+/// Returns the canonical absolute path. Directories are allowed (opened in Explorer).
+pub fn validate_file_target(path: &Path) -> Result<PathBuf, LaunchError> {
+    if path.as_os_str().is_empty() {
+        return Err(LaunchError::Empty);
+    }
+    if !path.is_absolute() {
+        return Err(LaunchError::NotAbsolute);
+    }
+    let canonical = fs::canonicalize(path).map_err(|_| LaunchError::Missing)?;
+    let meta = fs::metadata(&canonical).map_err(|_| LaunchError::Missing)?;
+    if !meta.is_file() && !meta.is_dir() {
+        return Err(LaunchError::NotAFile);
+    }
+    Ok(canonical)
+}
+
 /// Validates a directly discovered executable (registry App Paths): existing file with
 /// an `.exe` or `.com` extension.
 pub fn validate_executable(path: &Path) -> Result<PathBuf, LaunchError> {
@@ -108,6 +125,52 @@ pub fn validate_uri(uri: &str, allowlist: &[&str]) -> Result<(), LaunchError> {
     } else {
         Err(LaunchError::InvalidUri)
     }
+}
+
+/// Hosts trusted for web-search URLs produced by the web provider.
+pub const WEB_SEARCH_HOSTS: &[&str] = &[
+    "www.google.com",
+    "www.bing.com",
+    "duckduckgo.com",
+    "search.brave.com",
+];
+
+const MAX_WEB_SEARCH_URL_LEN: usize = 4096;
+
+/// Validates a web-search URL before it is handed to `ShellExecuteW`.
+///
+/// Only `https://` URLs on the trusted search-engine host allowlist composed of
+/// URL-safe ASCII characters (templates plus percent-encoded user text) pass.
+/// This rejects arbitrary schemes, hosts, credentials, ports and whitespace.
+pub fn validate_web_search_url(url: &str) -> Result<(), LaunchError> {
+    if url.is_empty() {
+        return Err(LaunchError::Empty);
+    }
+    if url.len() > MAX_WEB_SEARCH_URL_LEN {
+        return Err(LaunchError::InvalidUri);
+    }
+    let allowed_char = |b: u8| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'.' | b'_' | b'~' | b':' | b'/' | b'?' | b'&' | b'=' | b'%'
+            )
+    };
+    if !url.bytes().all(allowed_char) {
+        return Err(LaunchError::InvalidUri);
+    }
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or(LaunchError::InvalidUri)?;
+    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let host = &rest[..host_end];
+    if !WEB_SEARCH_HOSTS
+        .iter()
+        .any(|trusted| host.eq_ignore_ascii_case(trusted))
+    {
+        return Err(LaunchError::InvalidUri);
+    }
+    Ok(())
 }
 
 /// Validates an existing file or directory that lives under a trusted root.
@@ -217,5 +280,32 @@ mod tests {
         assert_eq!(validate_uri("", &allow), Err(LaunchError::Empty));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validates_web_search_urls_against_trusted_hosts() {
+        for ok in [
+            "https://www.google.com/search?q=rust%20%E5%85%A8%E8%A7%92",
+            "https://www.bing.com/search?q=test",
+            "https://duckduckgo.com/?q=test",
+            "https://search.brave.com/search?q=test",
+        ] {
+            assert!(validate_web_search_url(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            "http://www.google.com/search?q=test",
+            "javascript:alert(1)",
+            "https://evil.com/?q=test",
+            "https://www.google.com.evil.com/search?q=test",
+            "https://www.google.com@evil.com/search?q=test",
+            "https://www.google.com:8443/search?q=test",
+            "https://www.google.com/search?q=hello world",
+            "https://www.google.com/search?q=\"quote\"",
+            "https://www.google.com/search?q=back\\slash",
+            "file:///C:/Windows/System32/calc.exe",
+        ] {
+            assert!(validate_web_search_url(bad).is_err(), "{bad}");
+        }
     }
 }

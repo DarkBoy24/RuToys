@@ -3,12 +3,17 @@
 /// Leading character that switches the launcher into restricted command mode.
 pub const COMMAND_PREFIX: char = '>';
 
+/// Leading character that switches the launcher into web search mode.
+pub const WEB_PREFIX: char = '?';
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueryMode {
-    /// Normal application / calculator / settings search.
+    /// Normal application / calculator / settings / file search.
     Search,
     /// Restricted built-in command search (`>...`).
     Commands,
+    /// Explicit web search (`?...`).
+    Web,
 }
 
 /// Parsed and pre-normalized query passed to every eligible provider.
@@ -20,6 +25,7 @@ pub struct ParsedQuery {
     tokens: Vec<String>,
     mode: QueryMode,
     command_text: Option<String>,
+    web_text: Option<String>,
 }
 
 impl ParsedQuery {
@@ -39,6 +45,23 @@ impl ParsedQuery {
                 tokens,
                 mode: QueryMode::Commands,
                 command_text: Some(command_text),
+                web_text: None,
+            }
+        } else if let Some(rest) = trimmed.strip_prefix(WEB_PREFIX) {
+            let web_text = rest.trim().to_string();
+            let normalized = normalize(&web_text);
+            let tokens = normalized
+                .split_whitespace()
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            Self {
+                raw: raw.to_string(),
+                trimmed,
+                normalized,
+                tokens,
+                mode: QueryMode::Web,
+                command_text: None,
+                web_text: Some(web_text),
             }
         } else {
             let normalized = normalize(&trimmed);
@@ -53,6 +76,7 @@ impl ParsedQuery {
                 tokens,
                 mode: QueryMode::Search,
                 command_text: None,
+                web_text: None,
             }
         }
     }
@@ -82,6 +106,11 @@ impl ParsedQuery {
     /// Command text without the leading `>` in command mode.
     pub fn command_text(&self) -> Option<&str> {
         self.command_text.as_deref()
+    }
+
+    /// Web search text without the leading `?` in web mode, original casing.
+    pub fn web_text(&self) -> Option<&str> {
+        self.web_text.as_deref()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -137,6 +166,21 @@ mod tests {
         assert_eq!(q.command_text(), Some("Refresh  Apps"));
         assert_eq!(q.normalized(), "refresh apps");
         assert_eq!(q.tokens(), &["refresh", "apps"]);
+    }
+
+    #[test]
+    fn web_mode_strips_prefix_and_rejects_empty() {
+        let q = ParsedQuery::parse("?  Rust 全角 café ");
+        assert_eq!(q.mode(), QueryMode::Web);
+        assert_eq!(q.web_text(), Some("Rust 全角 café"));
+        assert_eq!(q.normalized(), "rust 全角 café");
+        assert_eq!(q.command_text(), None);
+
+        let bare = ParsedQuery::parse("  ?   ");
+        assert_eq!(bare.mode(), QueryMode::Web);
+        assert_eq!(bare.web_text(), Some(""));
+        assert!(bare.normalized().is_empty());
+        assert!(!bare.is_empty(), "bare ? still selects web mode");
     }
 
     #[test]

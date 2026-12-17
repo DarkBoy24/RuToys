@@ -37,6 +37,22 @@ pub struct Settings {
     pub launcher_width_dip: u32,
     /// Trim process working set when launcher hides to minimize idle RAM.
     pub trim_memory_on_hide: bool,
+    /// Enable the local file search provider and its SQLite fallback index.
+    pub file_search_enabled: bool,
+    /// Directories to index. Empty means the default user document folders.
+    pub file_index_dirs: Vec<String>,
+    /// Directory subtrees excluded from indexing.
+    pub file_index_excluded_dirs: Vec<String>,
+    /// Lower-case file extensions (with or without a leading dot) to exclude.
+    pub file_index_excluded_extensions: Vec<String>,
+    /// Maximum directory recursion depth below each indexed root.
+    pub file_index_max_depth: usize,
+    /// Hard cap on indexed files and directories per scan.
+    pub file_index_max_entries: usize,
+    /// Enable the `?query` web search provider.
+    pub web_search_enabled: bool,
+    /// Default web search engine key (`google`, `bing`, `duckduckgo`, `brave`).
+    pub web_search_engine: String,
 }
 
 impl Default for Settings {
@@ -49,6 +65,21 @@ impl Default for Settings {
             backdrop: BackdropMode::Acrylic,
             launcher_width_dip: 680,
             trim_memory_on_hide: true,
+            file_search_enabled: true,
+            file_index_dirs: Vec::new(),
+            file_index_excluded_dirs: Vec::new(),
+            file_index_excluded_extensions: vec![
+                "tmp".to_string(),
+                "temp".to_string(),
+                "log".to_string(),
+                "dmp".to_string(),
+                "partial".to_string(),
+                "crdownload".to_string(),
+            ],
+            file_index_max_depth: 5,
+            file_index_max_entries: 20_000,
+            web_search_enabled: true,
+            web_search_engine: "google".to_string(),
         }
     }
 }

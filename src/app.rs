@@ -13,12 +13,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_CLOSE, WM_TIMER,
 };
 
+use crate::files::service::FileIndexService;
 use crate::launcher::hotkey::{LAUNCHER_HOTKEY_ID, RegisteredHotkey};
 use crate::launcher::window::{
     LauncherWindow, WM_APP_INDEX_READY, WM_APP_SEARCH_UPDATE, WM_APP_WAKE,
 };
 use crate::providers::{
-    ApplicationIndex, ApplicationProvider, CalculatorProvider, CommandProvider, SettingsProvider,
+    ApplicationIndex, ApplicationProvider, CalculatorProvider, CommandProvider, FileProvider,
+    SettingsProvider, WebProvider,
 };
 use crate::search::{EngineConfig, SearchEngine, SearchProvider};
 use crate::settings::storage::{default_settings_path, load_or_create};
@@ -92,12 +94,27 @@ pub fn run(options: RunOptions) -> Result<(), String> {
     app_index.set_on_ready(Arc::new(move || {
         post_window_message(hwnd_bits, WM_APP_INDEX_READY);
     }));
-    let providers: Vec<Arc<dyn SearchProvider>> = vec![
+
+    // Phase 3: background SQLite fallback file index (Windows Search is queried live).
+    let file_service = Arc::new(FileIndexService::new(&settings));
+    file_service.set_on_ready(Arc::new(move || {
+        post_window_message(hwnd_bits, WM_APP_INDEX_READY);
+    }));
+
+    let mut providers: Vec<Arc<dyn SearchProvider>> = vec![
         Arc::new(ApplicationProvider::new(Arc::clone(&app_index))),
         Arc::new(CalculatorProvider),
         Arc::new(SettingsProvider),
-        Arc::new(CommandProvider),
     ];
+    if settings.file_search_enabled {
+        providers.push(Arc::new(FileProvider::new(Arc::new(
+            file_service.index().clone(),
+        ))));
+    }
+    if let Some(web) = WebProvider::from_settings(&settings) {
+        providers.push(Arc::new(web));
+    }
+    providers.push(Arc::new(CommandProvider));
     let engine = Arc::new(SearchEngine::new(
         providers,
         EngineConfig::default(),
@@ -106,7 +123,9 @@ pub fn run(options: RunOptions) -> Result<(), String> {
         })),
     ));
     window.attach_search(Arc::clone(&engine), Some(Arc::clone(&app_index)));
+    window.attach_file_index(Arc::clone(&file_service));
     app_index.refresh();
+    file_service.refresh();
 
     primary.start_ipc_listener(hwnd);
 
@@ -145,11 +164,12 @@ pub fn run(options: RunOptions) -> Result<(), String> {
 
     let loop_res = run_message_loop(hwnd, options.smoke_exit_after.is_some());
 
-    // Explicit ordered teardown: unregister hotkey -> stop IPC listener -> drop window -> drop COM.
+    // Explicit ordered teardown: unregister hotkey -> stop IPC listener -> stop file index worker -> drop window -> drop COM.
     if let Some(mut hk) = _hotkey.take() {
         hk.unregister();
     }
     primary.shutdown();
+    file_service.shutdown();
     drop(window);
 
     if let Err(err) = loop_res {

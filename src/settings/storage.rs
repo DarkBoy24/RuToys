@@ -29,8 +29,10 @@ pub fn load_or_create(path: &Path) -> Settings {
     match fs::read_to_string(path) {
         Ok(raw) => match toml::from_str::<Settings>(&raw) {
             Ok(mut parsed) => {
-                // Clamp dimensions to sane bounds.
+                // Clamp dimensions and index limits to sane bounds.
                 parsed.launcher_width_dip = parsed.launcher_width_dip.clamp(440, 1200);
+                parsed.file_index_max_depth = parsed.file_index_max_depth.clamp(1, 16);
+                parsed.file_index_max_entries = parsed.file_index_max_entries.clamp(1, 500_000);
                 parsed
             }
             Err(err) => {

@@ -12,6 +12,8 @@ impl ProviderId {
     pub const CALCULATOR: Self = Self("calculator");
     pub const SETTINGS: Self = Self("settings");
     pub const COMMANDS: Self = Self("commands");
+    pub const FILES: Self = Self("files");
+    pub const WEB: Self = Self("web");
 
     #[inline]
     pub const fn as_str(self) -> &'static str {
@@ -32,7 +34,11 @@ pub enum ResultKind {
     Calculator,
     CalculatorError,
     Settings,
+    SettingsEdit,
     Command,
+    File,
+    Folder,
+    Web,
 }
 
 /// Stable per-provider result identity used for deduplication.
@@ -59,10 +65,14 @@ pub struct IconKey(pub Arc<str>);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CommandId {
     RefreshApplications,
+    RefreshFiles,
     OpenSettingsFile,
     OpenLogFolder,
     CopyVersion,
     Quit,
+    Shutdown,
+    Restart,
+    EmptyRecycleBin,
 }
 
 impl CommandId {
@@ -70,10 +80,14 @@ impl CommandId {
     pub const fn key(self) -> &'static str {
         match self {
             Self::RefreshApplications => "refresh-applications",
+            Self::RefreshFiles => "refresh-files",
             Self::OpenSettingsFile => "open-settings-file",
             Self::OpenLogFolder => "open-log-folder",
             Self::CopyVersion => "copy-version",
             Self::Quit => "quit",
+            Self::Shutdown => "shutdown",
+            Self::Restart => "restart",
+            Self::EmptyRecycleBin => "empty-recycle-bin",
         }
     }
 }
@@ -92,6 +106,12 @@ pub enum Action {
     CopyText(Arc<str>),
     /// Execute a registered built-in command.
     RunCommand(CommandId),
+    /// Open a validated existing file or directory with its default shell handler.
+    OpenFile(Arc<PathBuf>),
+    /// Open Explorer with the validated file or directory selected.
+    OpenContainingFolder(Arc<PathBuf>),
+    /// Open a trusted, allow-listed web search URL in the default browser.
+    OpenWebSearch(Arc<str>),
 }
 
 /// A single search result passed between provider threads and the UI.
