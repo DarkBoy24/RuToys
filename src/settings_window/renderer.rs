@@ -26,7 +26,7 @@ use crate::settings::BackdropMode;
 use crate::system::monitor::px_to_dip;
 
 use super::model::{
-    Control, ControlKind, SettingField, SettingsSection, SettingsUiModel,
+    Control, ControlKind, SettingsSection, SettingsUiModel,
 };
 
 pub const SIDEBAR_WIDTH_DIP: f32 = 210.0;
@@ -328,7 +328,7 @@ impl SettingsRenderer {
             a: 1.0,
         };
 
-        let rt = &self.render_target;
+        let rt = self.render_target.clone();
         unsafe {
             rt.BindDC(hdc, &raw const client_rect)?;
             rt.BeginDraw();
@@ -368,7 +368,7 @@ impl SettingsRenderer {
         success_color: D2D1_COLOR_F,
     ) -> windows::core::Result<()> {
         let rt = &self.render_target;
-        let bg_brush = brush(rt, bg)?;
+        let _bg_brush = brush(rt, bg)?;
         let sidebar_brush = brush(rt, sidebar_bg)?;
         let primary_brush = brush(rt, palette.text_primary)?;
         let muted_brush = brush(rt, palette.text_muted)?;
@@ -802,7 +802,7 @@ impl SettingsRenderer {
         let text_brush = if primary {
             brush(rt, D2D1_COLOR_F { r: 0.06, g: 0.06, b: 0.08, a: 1.0 })?
         } else {
-            brush(rt, *primary_brush_color(primary_brush))?
+            brush(rt, primary_brush_color(primary_brush))?
         };
         self.draw_text_centered(label, rect, &text_brush, 13.0)
     }
@@ -857,6 +857,7 @@ impl SettingsRenderer {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_text(
         &self,
         text: &str,

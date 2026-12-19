@@ -6,5 +6,6 @@ pub mod launcher;
 pub mod providers;
 pub mod search;
 pub mod settings;
+pub mod settings_window;
 pub mod system;
 pub mod utils;

@@ -31,15 +31,13 @@ fn init_logging() {
 }
 
 fn parse_args() -> RunOptions {
-    let mut opts = RunOptions {
-        smoke_exit_after: None,
-        start_hidden: false,
-    };
+    let mut opts = RunOptions::default();
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--hidden" => opts.start_hidden = true,
+            "--settings" => opts.open_settings = true,
             "--smoke-ms" => {
                 if let Some(val) = args.next() {
                     if let Ok(ms) = val.parse::<u64>() {

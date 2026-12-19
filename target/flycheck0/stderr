@@ -1,1 +1,3 @@
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.17s
+    Blocking waiting for file lock on build directory
+    Checking ru-toys v0.1.0 (E:\Web Projects\RuToys)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 32.41s

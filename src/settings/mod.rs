@@ -112,7 +112,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            hotkey: "Alt+Space".to_string(),
+            hotkey: "Alt+Shift+Space".to_string(),
             hide_on_focus_loss: true,
             clear_on_hide: true,
             theme: ThemeMode::System,

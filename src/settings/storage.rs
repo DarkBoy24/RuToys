@@ -64,12 +64,13 @@ pub fn load_or_create(path: &Path) -> Settings {
     }
 }
 
+/// Result of tolerant field-by-field settings parsing.
+pub type ParseSettingsResult = Result<(Settings, Vec<(&'static str, String)>), toml::de::Error>;
+
 /// Parses TOML settings field-by-field so one bad value never discards the rest.
 ///
 /// Returns `Err` only for a TOML syntax error. Unknown keys are ignored.
-pub fn parse_settings_tolerant(
-    raw: &str,
-) -> Result<(Settings, Vec<(&'static str, String)>), toml::de::Error> {
+pub fn parse_settings_tolerant(raw: &str) -> ParseSettingsResult {
     let table: toml::Table = toml::from_str(raw)?;
     let mut settings = Settings::default();
     let mut warnings: Vec<(&'static str, String)> = Vec::new();

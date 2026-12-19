@@ -33,6 +33,24 @@ pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\RuToys.Ipc.v1";
 const CLIENT_READ_TIMEOUT_MS: u32 = 250;
 const PIPE_MAX_INSTANCES: u32 = 8;
 
+/// Commands a secondary process can deliver to the running primary instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpcCommand {
+    /// Show/focus the launcher window.
+    Wake,
+    /// Open the in-process settings window (never spawns another instance).
+    OpenSettings,
+}
+
+impl IpcCommand {
+    pub fn payload(self) -> &'static [u8] {
+        match self {
+            IpcCommand::Wake => b"WAKE\n",
+            IpcCommand::OpenSettings => b"SETTINGS\n",
+        }
+    }
+}
+
 /// Outcome of attempting to acquire the single-instance lock.
 pub enum AcquireOutcome {
     /// This process is the primary instance and owns the mutex + shutdown handle.
@@ -61,6 +79,7 @@ pub struct PrimaryInstance {
     shutdown_event: SendHandle,
     target_hwnd: Arc<AtomicIsize>,
     wake_msg: u32,
+    settings_msg: u32,
     listener_thread: Option<JoinHandle<()>>,
 }
 
@@ -70,11 +89,29 @@ impl PrimaryInstance {
         Self::acquire_named(DEFAULT_MUTEX_NAME, DEFAULT_PIPE_NAME, wake_msg)
     }
 
+    /// Like [`Self::acquire`] but sends a specific IPC command when another instance exists.
+    pub fn acquire_with_command(
+        wake_msg: u32,
+        command: IpcCommand,
+    ) -> windows::core::Result<AcquireOutcome> {
+        Self::acquire_named_with_command(DEFAULT_MUTEX_NAME, DEFAULT_PIPE_NAME, wake_msg, command)
+    }
+
     /// Named variant for deterministic isolated testing.
     pub fn acquire_named(
         mutex_name: &str,
         pipe_name: &str,
         wake_msg: u32,
+    ) -> windows::core::Result<AcquireOutcome> {
+        Self::acquire_named_with_command(mutex_name, pipe_name, wake_msg, IpcCommand::Wake)
+    }
+
+    /// Named variant with an explicit secondary command for deterministic testing.
+    pub fn acquire_named_with_command(
+        mutex_name: &str,
+        pipe_name: &str,
+        wake_msg: u32,
+        command: IpcCommand,
     ) -> windows::core::Result<AcquireOutcome> {
         let wide_mutex = to_wide_null(mutex_name);
         let mutex = unsafe { CreateMutexW(None, false, PCWSTR(wide_mutex.as_ptr()))? };
@@ -84,7 +121,7 @@ impl PrimaryInstance {
             unsafe {
                 let _ = CloseHandle(mutex);
             }
-            let woke_primary = send_wake_signal(pipe_name);
+            let woke_primary = send_command_signal(pipe_name, command);
             return Ok(AcquireOutcome::SecondaryNotified { woke_primary });
         }
 
@@ -104,13 +141,20 @@ impl PrimaryInstance {
             shutdown_event: SendHandle::from_handle(shutdown_event),
             target_hwnd: Arc::new(AtomicIsize::new(0)),
             wake_msg,
+            settings_msg: 0,
             listener_thread: None,
         }))
     }
 
     /// Starts the event-driven overlapped named-pipe listener targeting `hwnd`.
     pub fn start_ipc_listener(&mut self, hwnd: HWND) {
+        self.start_ipc_listener_with_settings(hwnd, 0);
+    }
+
+    /// Starts the listener and also routes `SETTINGS` requests to `settings_msg`.
+    pub fn start_ipc_listener_with_settings(&mut self, hwnd: HWND, settings_msg: u32) {
         self.target_hwnd.store(hwnd.0 as isize, Ordering::Release);
+        self.settings_msg = settings_msg;
         if self.listener_thread.is_some() {
             return;
         }
@@ -119,6 +163,7 @@ impl PrimaryInstance {
         let shutdown_event = self.shutdown_event;
         let target_hwnd = Arc::clone(&self.target_hwnd);
         let wake_msg = self.wake_msg;
+        let settings_msg = self.settings_msg;
 
         // Synchronize startup until the first pipe instance is created so rapid immediate
         // secondary launches never observe ERROR_FILE_NOT_FOUND.
@@ -127,7 +172,14 @@ impl PrimaryInstance {
         let handle = thread::Builder::new()
             .name("rutoys-ipc".to_string())
             .spawn(move || {
-                ipc_listener_loop(&pipe_name, shutdown_event, &target_hwnd, wake_msg, ready_tx);
+                ipc_listener_loop(
+                    &pipe_name,
+                    shutdown_event,
+                    &target_hwnd,
+                    wake_msg,
+                    settings_msg,
+                    ready_tx,
+                );
             });
 
         match handle {
@@ -320,7 +372,10 @@ fn read_client_overlapped(
         }
         total += transferred as usize;
 
-        if buf[..total].contains(&b'\n') || buf[..total].starts_with(b"WAKE") {
+        if buf[..total].contains(&b'\n')
+            || buf[..total].starts_with(b"WAKE")
+            || buf[..total].starts_with(b"SETTINGS")
+        {
             break;
         }
 
@@ -336,6 +391,7 @@ fn ipc_listener_loop(
     shutdown_event: SendHandle,
     target_hwnd: &Arc<AtomicIsize>,
     wake_msg: u32,
+    settings_msg: u32,
     ready_tx: std::sync::mpsc::SyncSender<()>,
 ) {
     let wide_pipe = to_wide_null(pipe_name);
@@ -450,19 +506,28 @@ fn ipc_listener_loop(
             match read_client_overlapped(pipe, shutdown_event.as_handle(), io_event, &mut buf) {
                 ReadOutcome::Complete(n) => {
                     let msg = std::str::from_utf8(&buf[..n]).unwrap_or("");
-                    if msg.starts_with("WAKE") {
+                    let (wants_wake, wants_settings) = (
+                        msg.starts_with("WAKE"),
+                        msg.starts_with("SETTINGS") && settings_msg != 0,
+                    );
+                    if wants_wake || wants_settings {
                         let raw_hwnd = target_hwnd.load(Ordering::Acquire);
                         if raw_hwnd != 0 {
+                            let out_msg = if wants_settings { settings_msg } else { wake_msg };
                             let hwnd = HWND(raw_hwnd as *mut core::ffi::c_void);
                             unsafe {
                                 let _ = PostMessageW(
                                     Some(hwnd),
-                                    wake_msg,
+                                    out_msg,
                                     Default::default(),
                                     Default::default(),
                                 );
                             }
-                            info!("Processed IPC wake request from secondary instance");
+                            if wants_settings {
+                                info!("Processed IPC settings request from secondary instance");
+                            } else {
+                                info!("Processed IPC wake request from secondary instance");
+                            }
                         }
                     }
                 }
@@ -509,6 +574,11 @@ fn ipc_listener_loop(
 
 /// Sends a `"WAKE\n"` message to an existing primary instance over the named pipe.
 pub fn send_wake_signal(pipe_name: &str) -> bool {
+    send_command_signal(pipe_name, IpcCommand::Wake)
+}
+
+/// Sends one IPC command payload to an existing primary instance.
+pub fn send_command_signal(pipe_name: &str, command: IpcCommand) -> bool {
     unsafe {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
     }
@@ -529,7 +599,7 @@ pub fn send_wake_signal(pipe_name: &str) -> bool {
 
         match file {
             Ok(handle) => {
-                let payload = b"WAKE\n";
+                let payload = command.payload();
                 let mut written = 0u32;
                 let ok = unsafe {
                     WriteFile(handle, Some(payload), Some(&raw mut written), None).is_ok()

@@ -12,7 +12,7 @@ pub const LAUNCHER_HOTKEY_ID: i32 = 1;
 const REPLACEMENT_HOTKEY_ID: i32 = 101;
 
 /// Restores the default global activation hotkey.
-pub const DEFAULT_HOTKEY: &str = "Alt+Space";
+pub const DEFAULT_HOTKEY: &str = "Alt+Shift+Space";
 
 /// Returns a user-facing validation message for `spec`, or `Ok(())` when parseable.
 pub fn validate_hotkey_spec(spec: &str) -> Result<(), String> {

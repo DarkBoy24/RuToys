@@ -270,7 +270,7 @@ mod tests {
         let expected = startup_command(exe, true);
         set_run_value(&subkey, RUN_VALUE_NAME, &expected).unwrap();
         set_run_value(&subkey, RUN_VALUE_NAME, &expected).unwrap();
-        assert_eq!(query_value(&subkey, RUN_VALUE_NAME).unwrap(), true);
+        assert!(query_value(&subkey, RUN_VALUE_NAME).unwrap());
         assert_eq!(
             query_value_string(&subkey, RUN_VALUE_NAME).unwrap().as_deref(),
             Some(expected.as_str())
@@ -278,7 +278,7 @@ mod tests {
 
         delete_run_value(&subkey, RUN_VALUE_NAME).unwrap();
         delete_run_value(&subkey, RUN_VALUE_NAME).unwrap();
-        assert_eq!(query_value(&subkey, RUN_VALUE_NAME).unwrap(), false);
+        assert!(!query_value(&subkey, RUN_VALUE_NAME).unwrap());
         // Unrelated startup entries remain untouched.
         assert_eq!(
             query_value_string(&subkey, other_name).unwrap().as_deref(),
@@ -291,7 +291,7 @@ mod tests {
     #[test]
     fn missing_key_query_is_false_not_error() {
         let subkey = test_subkey("missing");
-        assert_eq!(query_value(&subkey, RUN_VALUE_NAME).unwrap(), false);
+        assert!(!query_value(&subkey, RUN_VALUE_NAME).unwrap());
         assert!(query_value_string(&subkey, RUN_VALUE_NAME).unwrap().is_none());
     }
 }

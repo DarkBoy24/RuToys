@@ -27,6 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDC_ARROW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE,
     SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, UNICODE_NOCHAR, UnregisterClassW, WA_INACTIVE,
+    RegisterWindowMessageW,
     WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_HOTKEY,
     WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT,
     WM_SETFOCUS, WM_TIMER, WM_UNICHAR, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
@@ -46,6 +47,7 @@ use crate::providers::commands::{ConfirmationDecision, ConfirmationState, confir
 use crate::search::engine::{SearchEngine, SearchEvent};
 use crate::search::result::{Action, CommandId, ResultKind, SearchResult};
 use crate::settings::{BackdropMode, Settings, ThemeMode};
+use crate::system::tray::{action_for_callback, callback_wants_menu, TrayAction, WM_APP_TRAY};
 use crate::system::monitor::{
     BASELINE_DPI, active_monitor_metrics, compute_placement, dip_to_px, metrics_for_monitor,
     placement_for_dpi_change, px_to_dip, window_dpi,
@@ -60,6 +62,8 @@ pub const WM_APP_WAKE: u32 = WM_APP + 1;
 pub const WM_APP_SEARCH_UPDATE: u32 = WM_APP + 2;
 /// Posted by the application index background refresh when a new snapshot is ready.
 pub const WM_APP_INDEX_READY: u32 = WM_APP + 3;
+/// Posted by IPC / app controllers to open the in-process settings window.
+pub const WM_APP_OPEN_SETTINGS: u32 = WM_APP + 5;
 const CARET_TIMER_ID: usize = 1;
 const CARET_BLINK_MS: u32 = 530;
 const CLASS_NAME: &str = "RuToys.LauncherWindow";
@@ -91,6 +95,10 @@ struct WindowState {
     results_generation: u64,
     feedback: Option<Feedback>,
     confirmation: ConfirmationState,
+    open_settings: Option<Rc<dyn Fn()>>,
+    tray_menu: Option<Rc<dyn Fn()>>,
+    taskbar_created: Option<Rc<dyn Fn()>>,
+    taskbar_created_msg: u32,
 }
 
 /// Owns the hidden-by-default floating Win32 launcher window and its Direct2D renderer.
@@ -137,6 +145,10 @@ impl LauncherWindow {
             TOTAL_LAUNCHER_HEIGHT_DIP,
         );
 
+        let taskbar_created_msg = {
+            let name = to_wide_null("TaskbarCreated");
+            unsafe { RegisterWindowMessageW(PCWSTR(name.as_ptr())) }
+        };
         let state = Rc::new(RefCell::new(WindowState {
             settings,
             renderer: None,
@@ -157,6 +169,10 @@ impl LauncherWindow {
             results_generation: 0,
             feedback: None,
             confirmation: ConfirmationState::new(),
+            open_settings: None,
+            tray_menu: None,
+            taskbar_created: None,
+            taskbar_created_msg,
         }));
 
         let raw_state = Rc::into_raw(Rc::clone(&state));
@@ -256,6 +272,90 @@ impl LauncherWindow {
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
+    }
+
+    /// Registers the app callback that opens/focuses the in-process settings window.
+    pub fn set_open_settings_handler(&self, handler: impl Fn() + 'static) {
+        self.state.borrow_mut().open_settings = Some(Rc::new(handler));
+    }
+
+    /// Registers the app callback that shows and dispatches the tray context menu.
+    pub fn set_tray_menu_handler(&self, handler: impl Fn() + 'static) {
+        self.state.borrow_mut().tray_menu = Some(Rc::new(handler));
+    }
+
+    /// Registers the callback invoked when Explorer broadcasts `TaskbarCreated`.
+    pub fn set_taskbar_created_handler(&self, handler: impl Fn() + 'static) {
+        self.state.borrow_mut().taskbar_created = Some(Rc::new(handler));
+    }
+
+    /// Replaces the search engine after settings changed which providers are active.
+    pub fn replace_search(
+        &self,
+        engine: Arc<SearchEngine>,
+        app_index: Option<Arc<ApplicationIndex>>,
+    ) {
+        let has_query = {
+            let mut st = self.state.borrow_mut();
+            st.engine = Some(engine);
+            st.app_index = app_index;
+            st.pending_search = false;
+            st.search_generation = 0;
+            st.results_generation = 0;
+            st.results.clear();
+            st.result_selection.reset();
+            st.confirmation.cancel();
+            st.feedback = None;
+            st.visible && !st.input.is_empty()
+        };
+        if has_query {
+            trigger_search(self.hwnd, &self.state);
+        } else {
+            sync_window_height(self.hwnd, &self.state);
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
+    }
+
+    /// Applies updated settings live (theme, backdrop, width, hotkey label, behavior).
+    pub fn apply_settings(&self, settings: Settings) {
+        let (visible, width_dip) = {
+            let mut st = self.state.borrow_mut();
+            st.settings = settings;
+            let dwm_supported = configure_dwm_attributes(self.hwnd, &st.settings);
+            st.dwm_backdrop_supported = dwm_supported;
+            (st.visible, st.settings.launcher_width_dip)
+        };
+        if visible {
+            let dpi = window_dpi(self.hwnd);
+            let mut rect = RECT::default();
+            if unsafe { GetWindowRect(self.hwnd, &raw mut rect) }.is_ok() {
+                let new_width = dip_to_px(width_dip, dpi).max(1);
+                if rect.right - rect.left != new_width {
+                    unsafe {
+                        let _ = SetWindowPos(
+                            self.hwnd,
+                            None,
+                            0,
+                            0,
+                            new_width,
+                            rect.bottom - rect.top,
+                            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+            }
+            sync_window_height(self.hwnd, &self.state);
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    /// Diagnostic helper: committed settings snapshot held by the window.
+    pub fn settings_snapshot(&self) -> Settings {
+        self.state.borrow().settings.clone()
     }
 
     /// Diagnostic helper: compact file-index status shown in the footer.
@@ -456,6 +556,16 @@ unsafe extern "system" fn wnd_proc(
     // Borrow a non-owning reference for the duration of this message; ownership is reclaimed on WM_NCDESTROY.
     let state: &RefCell<WindowState> = unsafe { &*raw_ptr };
 
+    if state.borrow().taskbar_created_msg != 0
+        && msg == state.borrow().taskbar_created_msg
+    {
+        let handler = state.borrow().taskbar_created.clone();
+        if let Some(handler) = handler {
+            handler();
+        }
+        return LRESULT(0);
+    }
+
     match msg {
         WM_ERASEBKGND => LRESULT(1),
 
@@ -563,6 +673,27 @@ unsafe extern "system" fn wnd_proc(
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
+            }
+            LRESULT(0)
+        }
+
+        WM_APP_OPEN_SETTINGS => {
+            let handler = state.borrow().open_settings.clone();
+            if let Some(handler) = handler {
+                handler();
+            }
+            LRESULT(0)
+        }
+
+        WM_APP_TRAY => {
+            let callback = lparam.0;
+            if callback_wants_menu(callback) {
+                let handler = state.borrow().tray_menu.clone();
+                if let Some(handler) = handler {
+                    handler();
+                }
+            } else if let Some(TrayAction::OpenLauncher) = action_for_callback(callback) {
+                show_from_proc(hwnd, state);
             }
             LRESULT(0)
         }
@@ -1115,6 +1246,19 @@ fn activate_selected(hwnd: HWND, state: &RefCell<WindowState>, insert_into_query
     } else {
         result.action.clone()
     };
+
+    // Settings preference results open the in-process settings window directly.
+    // The standalone "Open settings file" command keeps editing settings.toml.
+    if result.kind == ResultKind::SettingsEdit
+        && matches!(action, Action::RunCommand(CommandId::OpenSettingsFile))
+    {
+        let handler = state.borrow().open_settings.clone();
+        if let Some(handler) = handler {
+            handler();
+            hide_from_proc(hwnd, state);
+            return;
+        }
+    }
 
     // Destructive commands need an explicit second activation. The first Enter
     // only arms the command and shows a prompt; Esc, typing, moving the selection

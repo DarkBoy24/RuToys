@@ -5,7 +5,7 @@
 //! painting, input routing and lifecycle.
 
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::files::config::{
     MAX_MAX_DEPTH, MAX_MAX_ENTRIES, MIN_MAX_DEPTH, MIN_MAX_ENTRIES,
@@ -227,6 +227,7 @@ impl DiagnosticsSnapshot {
     pub fn render_text(&self) -> String {
         let mut out = String::new();
         out.push_str(&format!("{APP_NAME} {APP_VERSION}\n"));
+        out.push_str(&format!("Version: {APP_VERSION}\n"));
         out.push_str(&format!("Build: {}\n", Self::build_info()));
         out.push_str(&format!(
             "Target: {}-{}\n",
@@ -352,12 +353,15 @@ pub struct SettingsUiModel {
     errors: Vec<SettingsValidationError>,
     status: StatusMessage,
     dirty: bool,
+    /// Last runtime diagnostics snapshot, shown dynamically in the About section.
+    runtime_diagnostics: DiagnosticsSnapshot,
     // Cached interactive control lists are built on demand so diagnostics strings
     // can refresh without losing focus indices.
 }
 
 impl SettingsUiModel {
     pub fn new(settings: Settings) -> Self {
+        let runtime_diagnostics = DiagnosticsSnapshot::default_for(&settings);
         Self {
             draft: settings.clone(),
             texts: TextDraft::from_settings(&settings),
@@ -369,7 +373,17 @@ impl SettingsUiModel {
             errors: Vec::new(),
             status: StatusMessage::default(),
             dirty: false,
+            runtime_diagnostics,
         }
+    }
+
+    /// Updates the cached runtime diagnostics shown in the About section.
+    pub fn refresh_diagnostics(&mut self, snapshot: DiagnosticsSnapshot) {
+        self.runtime_diagnostics = snapshot;
+    }
+
+    pub fn runtime_diagnostics(&self) -> &DiagnosticsSnapshot {
+        &self.runtime_diagnostics
     }
 
     /// Replaces the committed settings (for tests or after external reload).
@@ -401,6 +415,11 @@ impl SettingsUiModel {
     }
 
     pub fn focus_index(&self) -> usize {
+        self.focus_index
+    }
+
+    /// Alias matching the public naming used by tests and the window layer.
+    pub fn focused_index(&self) -> usize {
         self.focus_index
     }
 
@@ -483,11 +502,13 @@ impl SettingsUiModel {
             label: label.to_string(),
             description: description.to_string(),
         };
-        let info = |label: &str, value: impl Into<String>| Control {
-            kind: ControlKind::Info(label.to_string(), value.into()),
-            label: label.to_string(),
-            description: String::new(),
-        };
+        fn info(label: &str, value: impl Into<String>) -> Control {
+            Control {
+                kind: ControlKind::Info(label.to_string(), value.into()),
+                label: label.to_string(),
+                description: String::new(),
+            }
+        }
 
         match section {
             SettingsSection::General => vec![
@@ -636,7 +657,7 @@ impl SettingsUiModel {
                 button(
                     ActionField::RestoreDefaultHotkey,
                     &format!("Restore default ({DEFAULT_HOTKEY})"),
-                    "Set the hotkey field back to Alt+Space; press Apply to register it",
+                    "Set the hotkey field back to Alt+Shift+Space; press Apply to register it",
                 ),
                 info(
                     "Applied hotkey",
@@ -677,6 +698,49 @@ impl SettingsUiModel {
                 info(
                     "Log folder",
                     local_app_dir().join("logs").display().to_string(),
+                ),
+                info("Runtime · App index", self.runtime_diagnostics.app_index_status.clone()),
+                info("Runtime · File index", self.runtime_diagnostics.file_index_status.clone()),
+                info(
+                    "Runtime · Providers",
+                    if self.runtime_diagnostics.providers.is_empty() {
+                        "none".to_string()
+                    } else {
+                        self.runtime_diagnostics.providers.join(", ")
+                    },
+                ),
+                info("Runtime · Theme", self.runtime_diagnostics.theme.clone()),
+                info(
+                    "Runtime · Hotkey",
+                    format!(
+                        "{} ({})",
+                        self.runtime_diagnostics.hotkey,
+                        if self.runtime_diagnostics.hotkey_active {
+                            "active"
+                        } else {
+                            "not registered"
+                        }
+                    ),
+                ),
+                info(
+                    "Runtime · Tray",
+                    if self.runtime_diagnostics.tray_registered {
+                        "registered"
+                    } else {
+                        "not registered"
+                    },
+                ),
+                info(
+                    "Runtime · Startup",
+                    if self.runtime_diagnostics.startup_registered {
+                        "registered"
+                    } else {
+                        "disabled"
+                    },
+                ),
+                info(
+                    "Runtime · Uptime",
+                    format!("{}s", self.runtime_diagnostics.uptime.as_secs()),
                 ),
                 button(
                     ActionField::OpenLogFolder,
@@ -1349,18 +1413,18 @@ mod tests {
         m.set_text(SettingField::Hotkey, "Ctrl+Alt+K");
         assert!(m.apply(&mut host).is_err());
         assert_eq!(m.committed(), &settings);
-        assert_eq!(m.draft.hotkey, "Ctrl+Alt+K");
+        assert_eq!(m.draft(), &settings);
         assert_eq!(m.texts().hotkey, "Ctrl+Alt+K");
         assert!(m.is_dirty());
         assert!(m.status().is_error);
     }
 
     #[test]
-    fn restore_default_hotkey_enters_alt_space() {
+    fn restore_default_hotkey_enters_default() {
         let mut m = model();
         m.set_text(SettingField::Hotkey, "Ctrl+Shift+K");
         m.restore_default_hotkey();
-        assert_eq!(m.texts().hotkey, "Alt+Space");
+        assert_eq!(m.texts().hotkey, "Alt+Shift+Space");
         assert!(m.is_dirty());
     }
 

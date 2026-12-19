@@ -223,37 +223,42 @@ impl TrayController<Win32TrayBackend> {
 
     /// Shows the native context menu at the cursor. Returns the selected action.
     pub fn show_context_menu(&self) -> Option<TrayAction> {
-        let menu = unsafe { CreatePopupMenu() }.ok()?;
-        for (id, label) in TRAY_MENU_ITEMS {
-            if *id == 0 {
-                unsafe {
-                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                }
-            } else {
-                let wide = to_wide_null(label);
-                unsafe {
-                    let _ = AppendMenuW(menu, MF_STRING, *id as usize, PCWSTR(wide.as_ptr()));
-                }
+        show_context_menu_for(self.hwnd)
+    }
+}
+
+/// Shows the tray context menu owned by `hwnd` and maps the selection to an action.
+pub fn show_context_menu_for(hwnd: HWND) -> Option<TrayAction> {
+    let menu = unsafe { CreatePopupMenu() }.ok()?;
+    for (id, label) in TRAY_MENU_ITEMS {
+        if *id == 0 {
+            unsafe {
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            }
+        } else {
+            let wide = to_wide_null(label);
+            unsafe {
+                let _ = AppendMenuW(menu, MF_STRING, *id as usize, PCWSTR(wide.as_ptr()));
             }
         }
-        let mut pt = POINT::default();
-        let _ = unsafe { GetCursorPos(&raw mut pt) };
-        unsafe {
-            let _ = SetForegroundWindow(self.hwnd);
-        }
-        let flags = TPM_RETURNCMD.0 | TPM_NONOTIFY.0 | TPM_RIGHTBUTTON.0 | TPM_BOTTOMALIGN.0;
-        let selected = unsafe { TrackPopupMenuEx(menu, flags, pt.x, pt.y, self.hwnd, None) };
-        unsafe {
-            let _ = DestroyMenu(menu);
-            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                Some(self.hwnd),
-                windows::Win32::UI::WindowsAndMessaging::WM_NULL,
-                Default::default(),
-                Default::default(),
-            );
-        }
-        action_for_command_id(selected.0 as u32)
     }
+    let mut pt = POINT::default();
+    let _ = unsafe { GetCursorPos(&raw mut pt) };
+    unsafe {
+        let _ = SetForegroundWindow(hwnd);
+    }
+    let flags = TPM_RETURNCMD.0 | TPM_NONOTIFY.0 | TPM_RIGHTBUTTON.0 | TPM_BOTTOMALIGN.0;
+    let selected = unsafe { TrackPopupMenuEx(menu, flags, pt.x, pt.y, hwnd, None) };
+    unsafe {
+        let _ = DestroyMenu(menu);
+        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+            Some(hwnd),
+            windows::Win32::UI::WindowsAndMessaging::WM_NULL,
+            Default::default(),
+            Default::default(),
+        );
+    }
+    action_for_command_id(selected.0 as u32)
 }
 
 impl<B: TrayBackend> TrayController<B> {
